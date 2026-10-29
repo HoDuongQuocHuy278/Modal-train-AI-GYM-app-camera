@@ -1,0 +1,7 @@
+# Cấu hình cho module phát hiện YOLOv8
+yolov8:
+  model_path: weights/yolov8m.pt
+  task: detect
+  confidence_threshold: 0.28 # Ngưỡng tin cậy tối ưu phát hiện người (CCTV)
+  iou_threshold: 0.45 
+  classes: 0 

@@ -1,24 +1,21 @@
-import React from 'react';
-import { Settings, Trash2, Radio, MapPin, Wifi, WifiOff, Maximize2 } from 'lucide-react';
-import { Camera, CameraStatus } from '@/types/camera.types';
-import { Badge } from '@/components/ui/badge';
-import { ENV_CONFIG } from '@/configs/env.config';
+import React, { useState } from 'react';
+import { Settings, Trash2, Radio, Play, Square } from 'lucide-react';
+import { Camera } from '@/types/camera.types';
+import {
+  getCameraLiveProxyUrl,
+  getCameraStatusMeta,
+  isCameraAiActive,
+} from '@/utils/cameraStatus';
 
 interface CameraCardProps {
-  camera: Camera;
+  camera: Camera & { occupancyText?: string; isDemoReference?: boolean };
   onToggleAi: (id: string) => void;
   onEdit: (camera: Camera) => void;
   onDelete: (camera: Camera) => void;
   onTestConnection: (camera: Camera) => void;
   onOpenZoneStudio?: (camera: Camera) => void;
-}
-
-function statusVariant(status: CameraStatus): 'success' | 'warning' | 'danger' | 'info' | 'default' {
-  if (status === 'STREAMING') return 'success';
-  if (status === 'READY') return 'info';
-  if (status === 'RECONNECTING' || status === 'STARTING') return 'warning';
-  if (status === 'ERROR') return 'danger';
-  return 'default';
+  isTogglingAi?: boolean;
+  isTesting?: boolean;
 }
 
 export default function CameraCard({
@@ -28,227 +25,159 @@ export default function CameraCard({
   onDelete,
   onTestConnection,
   onOpenZoneStudio,
+  isTogglingAi = false,
+  isTesting = false,
 }: CameraCardProps): React.JSX.Element {
-  const isOnline =
-    camera.status === 'STREAMING' ||
-    camera.status === 'READY';
+  const isAiActive = isCameraAiActive(camera);
+  const statusMeta = getCameraStatusMeta(camera.status);
+  const isRealCamera = !camera.isDemoReference && !camera._id.startsWith('demo-');
 
-  const isAiActive = Boolean(camera.ai_process_info?.process_id);
+  const [showLiveStream, setShowLiveStream] = useState<boolean>(false);
+  const [liveError, setLiveError] = useState<boolean>(false);
 
-  const maskedRtsp =
-    camera.url_rtsp_masked ||
-    camera.url_rtsp?.replace(/:[^:@]*@/, ':***@') ||
-    '';
+  const liveProxyUrl =
+    showLiveStream && isRealCamera && !liveError
+      ? getCameraLiveProxyUrl(camera._id)
+      : '';
 
-  const resolutionDisplay = camera.resolution
-    ? `${camera.resolution.width}×${camera.resolution.height}`
-    : '—';
+  const displayImgUrl =
+    liveProxyUrl || camera.snapshot_url || '/camera-reference.png';
 
-  const cameraId = camera._id;
+  const isShowingReference =
+    !liveProxyUrl && !camera.snapshot_url;
 
-  const [imageError, setImageError] = React.useState(false);
-  const previewUrl =
-    camera.snapshot_url ||
-    (camera.url_rtsp
-      ? `${ENV_CONFIG.AI_BASE_URL}/tracking/${isAiActive ? 'live' : 'snapshot'}?url_rtsp=${encodeURIComponent(camera.url_rtsp)}`
-      : '');
+  const subtitle = camera.location_id
+    ? `${camera.name} · ${camera.location_id}`
+    : camera.name;
+
+  const occupancyDisplay =
+    camera.occupancyText ||
+    (isAiActive
+      ? `AI đang chạy · PID ${camera.ai_process_info?.process_id}`
+      : `${camera.resolution?.width || 1920}×${camera.resolution?.height || 1080} · ${
+          camera.codec || 'H264'
+        }`);
+
+  const handleToggleLive = () => {
+    setLiveError(false);
+    setShowLiveStream((prev) => !prev);
+  };
 
   return (
-    <div className="camera-card group">
-      {/* 1. Video Preview Area — Real RTSP Stream / Snapshot from AI Module */}
-      <div className="camera-preview-box relative overflow-hidden bg-[#080A0D]">
-        {/* Grid pattern background */}
-        <div
-          className="absolute inset-0 opacity-[0.04]"
-          style={{
-            backgroundImage:
-              'linear-gradient(to right, #fff 1px, transparent 1px), linear-gradient(to bottom, #fff 1px, transparent 1px)',
-            backgroundSize: '32px 32px',
+    <article className="panel camera">
+      {/* 1. Top Header */}
+      <div className="camera-top">
+        <div>
+          <h3>{camera.camera_code || camera.name}</h3>
+          <p>{subtitle}</p>
+        </div>
+        <div className="flex items-center gap-1.5 flex-wrap justify-end">
+          {isAiActive && <span className="tag good">AI Bật</span>}
+          <span className={`tag ${statusMeta.tagClass}`}>● {statusMeta.label}</span>
+        </div>
+      </div>
+
+      {/* 2. Video / Snapshot Feed */}
+      <div className="feed">
+        <img
+          key={`${camera._id}-${showLiveStream}-${liveError}-${camera.snapshot_url?.slice(0, 32) || 'ref'}`}
+          src={displayImgUrl}
+          alt={`Khung hình ${camera.name}`}
+          onError={() => {
+            if (showLiveStream) {
+              setLiveError(true);
+              setShowLiveStream(false);
+            }
           }}
         />
-
-        {/* Live Camera Feed / Snapshot Image */}
-        {previewUrl && !imageError && isOnline ? (
-          <img
-            key={`${camera._id}-${isAiActive}`}
-            src={previewUrl}
-            alt={camera.name}
-            onError={() => setImageError(true)}
-            className="absolute inset-0 w-full h-full object-cover"
-          />
-        ) : null}
-
-        {/* Gradient shadow for overlay readability */}
-        <div className="absolute inset-0 bg-gradient-to-t from-black/80 via-transparent to-black/60 pointer-events-none" />
-
-        {/* Fallback status overlay center when image is not loaded */}
-        {(!previewUrl || imageError || !isOnline) && (
-          <div className="absolute inset-0 flex flex-col items-center justify-center gap-2">
-            {isOnline ? (
-              isAiActive ? (
-                <>
-                  <div className="w-10 h-10 rounded-full border border-cyan-500/30 flex items-center justify-center">
-                    <div className="w-2 h-2 rounded-full bg-cyan-400 animate-pulse" />
-                  </div>
-                  <span className="font-mono text-[10px] text-cyan-400/70 tracking-widest">AI TRACKING</span>
-                </>
-              ) : (
-                <>
-                  <Wifi size={22} className="text-slate-600" />
-                  <span className="font-mono text-[10px] text-slate-600 tracking-widest">STREAM ACTIVE</span>
-                </>
-              )
-            ) : (
-              <>
-                <WifiOff size={22} className="text-yellow-600/60" />
-                <span className="font-mono text-[10px] text-yellow-600/60 tracking-widest uppercase">
-                  {camera.status}
-                </span>
-              </>
-            )}
-          </div>
-        )}
-
-        {/* Top: Status badges */}
-        <div className="camera-preview-overlay">
-          <Badge variant={statusVariant(camera.status)}>
-            <span
-              className={`w-1.5 h-1.5 rounded-full shrink-0 ${
-                camera.status === 'STREAMING'
-                  ? 'bg-emerald-400 animate-pulse'
-                  : camera.status === 'READY'
-                  ? 'bg-cyan-400'
-                  : camera.status === 'RECONNECTING'
-                  ? 'bg-yellow-400 animate-pulse'
-                  : 'bg-slate-500'
-              }`}
-            />
-            {camera.status}
-          </Badge>
-
-          <div className="flex items-center gap-1.5">
-            <Badge variant={isAiActive ? 'info' : 'default'}>
-              {isAiActive ? 'AI Active' : 'AI Off'}
-            </Badge>
-
-            {onOpenZoneStudio && (
-              <button
-                type="button"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  onOpenZoneStudio(camera);
-                }}
-                className="p-1 rounded bg-black/60 hover:bg-cyan-500 text-slate-300 hover:text-black transition-colors"
-                title="Mở to màn hình & Thiết lập vùng AI"
-              >
-                <Maximize2 size={12} />
-              </button>
-            )}
-          </div>
-        </div>
-
-        {/* Bottom: Telemetry */}
-        <div className="camera-preview-bottom text-xs font-mono">
-          <span>{resolutionDisplay}</span>
-          <span>{camera.fps ? `${camera.fps} FPS` : '—'}</span>
-          <span>{camera.codec || '—'}</span>
-        </div>
+        <span className="stamp">
+          {liveProxyUrl
+            ? 'LUỒNG TRỰC TIẾP QUA PROXY · BẢO MẬT'
+            : isShowingReference
+            ? 'ẢNH THAM KHẢO · CHƯA CHỤP KHUNG HÌNH'
+            : 'ẢNH CHỤP GẦN NHẤT · SẴN SÀNG'}
+        </span>
+        <span className="occupancy">{occupancyDisplay}</span>
       </div>
 
-      {/* 2. Camera Info Body */}
-      <div className="camera-card-body">
-        <div>
-          <div className="flex items-center justify-between gap-2">
-            <div className="camera-title font-semibold truncate">{camera.name}</div>
-            <span className="font-mono text-[0.65rem] text-[var(--color-secondary)] bg-[var(--color-neutral)] px-2 py-0.5 rounded border border-[var(--color-border)] shrink-0">
-              {camera.camera_code}
-            </span>
-          </div>
-          <div className="flex items-center gap-1.5 text-[var(--color-secondary)] text-xs mt-1">
-            <MapPin size={12} className="text-[var(--color-tertiary)] shrink-0" />
-            <span className="truncate">{camera.location_id || '—'}</span>
-          </div>
-        </div>
-
-        <div className="camera-rtsp text-xs font-mono truncate" title={camera.url_rtsp}>
-          {maskedRtsp || <span className="text-slate-600 italic">No RTSP URL configured</span>}
-        </div>
-
-        {/* Specs Grid */}
-        <div className="grid grid-cols-2 gap-x-4 gap-y-1.5 pt-2.5 border-t border-[var(--color-border)] text-xs">
-          {[
-            { label: 'Codec', value: camera.codec || '—' },
-            { label: 'Protocol', value: camera.stream_source_type || '—' },
-            { label: 'Mount', value: camera.orientation || '—' },
-            { label: 'Service', value: camera.is_active !== false ? 'Enabled' : 'Disabled', active: camera.is_active !== false },
-          ].map(({ label, value, active }) => (
-            <div key={label} className="flex items-center justify-between">
-              <span className="text-[var(--color-secondary)]">{label}:</span>
-              <span className={active !== undefined ? (active ? 'text-cyan-400 font-medium' : 'text-slate-500') : 'font-medium text-[var(--color-primary)]'}>
-                {value}
-              </span>
-            </div>
-          ))}
-        </div>
-      </div>
-
-      {/* 3. Action Footer */}
-      <div className="camera-card-footer">
-        {/* AI Toggle */}
+      {camera.last_error_message && (
         <div
-          className="switch-wrapper cursor-pointer"
-          onClick={() => onToggleAi(cameraId)}
-          role="button"
-          tabIndex={0}
-          onKeyDown={(e) => e.key === 'Enter' && onToggleAi(cameraId)}
-          aria-label={isAiActive ? 'Disable AI' : 'Enable AI'}
+          className="px-4 py-1.5 text-[11px] bg-red-500/10 text-[var(--red)] border-b border-[var(--line)] truncate"
+          title={camera.last_error_message}
         >
-          <div className={`switch-track ${isAiActive ? 'active' : ''}`}>
-            <div className="switch-thumb" />
-          </div>
-          <span className={`text-xs font-medium ${isAiActive ? 'text-cyan-400' : 'text-[var(--color-secondary)]'}`}>
-            {isAiActive ? 'AI Enabled' : 'AI Paused'}
-          </span>
+          {camera.last_error_message}
         </div>
+      )}
 
-        {/* Action Buttons */}
-        <div className="flex items-center gap-1.5">
+      {/* 3. Footer Bar */}
+      <div className="camera-bottom">
+        <span>
+          {camera.fps || 30} khung/giây · {camera.stream_source_type || 'RTSP'}
+        </span>
+
+        <div className="flex items-center gap-1.5 flex-wrap">
+          {isRealCamera && (
+            <button
+              type="button"
+              onClick={handleToggleLive}
+              className={showLiveStream ? 'active' : ''}
+              title={showLiveStream ? 'Dừng xem trực tiếp' : 'Mở luồng xem trực tiếp'}
+            >
+              {showLiveStream ? <Square size={11} /> : <Play size={11} />}
+            </button>
+          )}
+
+          <button
+            type="button"
+            disabled={isTogglingAi}
+            onClick={() => onToggleAi(camera._id)}
+            className={isAiActive ? 'active' : ''}
+            aria-pressed={isAiActive}
+            title={isAiActive ? 'Tắt nhận diện AI' : 'Bật nhận diện AI'}
+          >
+            {isTogglingAi ? 'Đang xử lý...' : isAiActive ? 'AI: Bật' : 'AI: Tắt'}
+          </button>
+
+          <button
+            type="button"
+            disabled={isTesting}
+            onClick={() => onTestConnection(camera)}
+            title="Kiểm tra kết nối & chụp khung hình thật"
+            aria-label={`Kiểm tra kết nối ${camera.camera_code}`}
+          >
+            <Radio size={12} className={isTesting ? 'animate-spin' : ''} />
+          </button>
+
+          <button
+            type="button"
+            onClick={() => onEdit(camera)}
+            title="Cấu hình camera"
+            aria-label={`Cấu hình ${camera.camera_code}`}
+          >
+            <Settings size={12} />
+          </button>
+
+          <button
+            type="button"
+            onClick={() => onDelete(camera)}
+            title="Xóa camera"
+            aria-label={`Xóa ${camera.camera_code}`}
+          >
+            <Trash2 size={12} />
+          </button>
+
           {onOpenZoneStudio && (
             <button
               type="button"
-              className="btn btn-secondary btn-sm text-cyan-400 hover:text-white hover:border-cyan-400"
+              className="unstyled-btn"
+              style={{ color: 'var(--accent)', fontWeight: 500, paddingLeft: 4 }}
               onClick={() => onOpenZoneStudio(camera)}
-              title="Mở to màn hình & Thiết lập vùng AI"
             >
-              <Maximize2 size={13} />
+              Thiết lập vùng ↗
             </button>
           )}
-          <button
-            type="button"
-            className="btn btn-secondary btn-sm"
-            onClick={() => onTestConnection(camera)}
-            title="Test RTSP connection"
-          >
-            <Radio size={13} />
-          </button>
-          <button
-            type="button"
-            className="btn btn-secondary btn-sm"
-            onClick={() => onEdit(camera)}
-            title="Edit camera"
-          >
-            <Settings size={13} />
-          </button>
-          <button
-            type="button"
-            className="btn btn-danger btn-sm"
-            onClick={() => onDelete(camera)}
-            title="Delete camera"
-          >
-            <Trash2 size={13} />
-          </button>
         </div>
       </div>
-    </div>
+    </article>
   );
 }

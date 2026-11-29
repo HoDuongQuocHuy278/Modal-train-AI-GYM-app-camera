@@ -11,6 +11,10 @@ export interface Zone {
   color: string;
   is_active: boolean;
   description?: string;
+  activity_group?: string;
+  zone_capacity?: number;
+  zone_threshold?: number;
+  dwell_threshold_min?: number;
   created_at?: string;
   updated_at?: string;
 }
@@ -28,8 +32,12 @@ export interface ZoneOccupancyState {
 
 export interface LivePersonTrack {
   id: string;
-  bbox: [number, number, number, number]; // [x1, y1, x2, y2]
+  person_id?: string;
+  bbox: [number, number, number, number]; // [x1, y1, x2, y2] in original camera frame pixels
   confidence?: number;
+  dominant_color?: string;
+  avatar?: string;
+  body_attributes?: Record<string, any>;
 }
 
 export interface LiveTrackingData {
@@ -37,9 +45,21 @@ export interface LiveTrackingData {
   timestamp: number;
   frame_width: number;
   frame_height: number;
+  coordinate_space?: string;
   tracks: LivePersonTrack[];
   count: number;
   status?: string;
+}
+
+export interface AnalyticsPipelineEvent {
+  event_type: 'zone_entry' | 'zone_exit' | 'zone_transition' | 'dwell_stop' | 'dwell_ping';
+  camera_id: string;
+  timestamp: number;
+  track_id: string;
+  zone_id?: string | null;
+  from_zone_id?: string | null;
+  to_zone_id?: string | null;
+  dwell_time?: number;
 }
 
 export interface ZoneEventLog {
@@ -48,7 +68,7 @@ export interface ZoneEventLog {
   zone_id: string;
   zone_name: string;
   camera_code: string;
-  event_type: 'ENTRY' | 'EXIT' | 'DWELL_ALERT';
+  event_type: 'ENTRY' | 'EXIT' | 'TRANSITION' | 'DWELL_ALERT';
   message: string;
   person_id: string;
 }

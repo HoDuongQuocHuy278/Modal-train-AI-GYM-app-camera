@@ -3,6 +3,10 @@ import react from '@vitejs/plugin-react';
 import tailwindcss from '@tailwindcss/vite';
 import path from 'path';
 
+const fePort = Number(process.env.FE_PORT) || 5573;
+const beProxyTarget = process.env.VITE_BE_PROXY_TARGET || 'http://127.0.0.1:3500';
+const aiProxyTarget = process.env.VITE_AI_PROXY_TARGET || 'http://127.0.0.1:8500';
+
 export default defineConfig({
   plugins: [
     tailwindcss(),
@@ -14,15 +18,24 @@ export default defineConfig({
     },
   },
   server: {
-    port: 5173,
+    port: fePort,
+    strictPort: true,
     host: true,
     proxy: {
-      '/ai-api': {
-        target: 'http://127.0.0.1:8000',
+      '/api': {
+        target: beProxyTarget,
         changeOrigin: true,
-        rewrite: (path) => path.replace(/^\/ai-api/, ''),
+      },
+      '/ai-api': {
+        target: aiProxyTarget,
+        changeOrigin: true,
+        rewrite: (reqPath) => reqPath.replace(/^\/ai-api/, ''),
       },
     },
   },
+  preview: {
+    port: fePort,
+    strictPort: true,
+    host: true,
+  },
 });
-

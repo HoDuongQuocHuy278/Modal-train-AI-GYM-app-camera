@@ -23,8 +23,8 @@ export default defineConfig({
   ],
 
   use: {
-    /* Đọc địa chỉ Staging từ biến môi trường STAGING_URL, mặc định localhost:5173 */
-    baseURL: process.env.STAGING_URL || 'http://localhost:5173',
+    /* Đọc địa chỉ Staging từ biến môi trường STAGING_URL, mặc định localhost:5573 */
+    baseURL: process.env.STAGING_URL || 'http://localhost:5573',
     trace: 'retain-on-failure',
     screenshot: 'only-on-failure',
     video: 'retain-on-failure',

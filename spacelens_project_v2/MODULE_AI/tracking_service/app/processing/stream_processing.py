@@ -13,6 +13,8 @@ import numpy as np
 from .stream_reader import StreamReader
 from app.utils.visualizer import draw_tracks
 from app.communication.redis_publish import RedisPublisher
+from app.utils.path_utils import mask_source_uri
+from app.utils.image_utils import unletterbox_bbox
 
 class StreamProcessor:
 
@@ -117,7 +119,16 @@ class StreamProcessor:
             if tid not in current_track_ids:
                 del self.final_track_mapping[tid]
 
-    def process_stream(self, url_rtsp, list_zone, camera_id, location_id, stop_event: threading.Event):
+    def process_stream(
+        self,
+        url_rtsp,
+        list_zone,
+        camera_id,
+        location_id,
+        stop_event: threading.Event,
+        stream_source_type: str | None = None,
+    ):
+        safe_url = mask_source_uri(str(url_rtsp))
         try:
             yolo_model_path = settings.read_yaml_config(settings.YOLOV8_CONFIG_PATH)
             bytetrack_config = settings.read_yaml_config(settings.BYTETRACK_CONFIG_PATH)
@@ -130,32 +141,46 @@ class StreamProcessor:
 
             # Initialize and start StreamReader
             self.stream_reader = StreamReader(target_size=(640, 640), queue_size=3)
-            self.stream_reader.start_read(url_rtsp)
+            self.stream_reader.start_read(
+                url_rtsp,
+                stream_source_type=stream_source_type,
+                stop_event=stop_event,
+            )
 
             # Wait for first frame to fetch metadata
             processed_first, meta = None, None
             for _ in range(100): # max 10 seconds timeout
+                if stop_event.is_set():
+                    logging.info(f"[StreamProcessor] Stop requested during startup: {safe_url}")
+                    return
                 processed_first, meta = self.stream_reader.get_frame(timeout=0.1)
                 if processed_first is not None:
                     break
 
             if processed_first is None or meta is None:
-                raise ValueError(f"Failed to read and preprocess first frame from StreamReader: {url_rtsp}")
+                raise ValueError(f"Failed to read and preprocess first frame from StreamReader: {safe_url}")
 
             last_refresh_time = time.time()
+            last_redis_warn_time = 0.0
+            last_empty_publish_time = 0.0
+            had_tracks_prev_frame = False
+            stream_disconnected = False
 
             while not stop_event.is_set():
                 frame, meta = self.stream_reader.get_frame(timeout=0.1)
                 if frame is None:
                     if not self.stream_reader.running:
                         logging.info("[StreamProcessor] StreamReader stopped. Exiting loop.")
+                        stream_disconnected = True
                         break
                     continue
 
                 # Run Object Tracking (YOLO + ByteTrack)
                 tracks = self.object_tracker.process_single_frame(frame)
 
-                # Pack and publish tracking data to Redis
+                # Pack and publish tracking data to Redis in original frame coordinate space
+                orig_w = int(meta.get("original_w") or meta["new_w"])
+                orig_h = int(meta.get("original_h") or meta["new_h"])
                 track_data = []
                 current_track_ids = set()
 
@@ -184,6 +209,9 @@ class StreamProcessor:
 
                     setattr(track, 'final_track_id', final_track_id)
                     ltrb = track.to_ltrb()
+                    orig_bbox = unletterbox_bbox(ltrb, meta, coordinate_space="letterbox")
+                    if orig_bbox is None:
+                        continue
                     score = getattr(track, 'score', 0.95)
 
                     # Extract avatar thumbnail, fine-grained body details & ReID features
@@ -207,7 +235,7 @@ class StreamProcessor:
                     track_data.append({
                         "id": str(final_track_id),
                         "person_id": str(final_track_id),
-                        "bbox": [float(x) for x in ltrb],
+                        "bbox": orig_bbox,
                         "confidence": round(float(score) * 100, 1) if score <= 1.0 else round(float(score), 1),
                         "dominant_color": dominant_color,
                         "avatar": crop_base64,
@@ -224,21 +252,38 @@ class StreamProcessor:
 
                 current_time = time.time()
                 if current_time - last_refresh_time > 10 and track_data:
-                    refresh_ttl(camera_id)
+                    try:
+                        refresh_ttl(camera_id)
+                    except Exception as ttl_err:
+                        logging.debug(f"[Redis] refresh_ttl skipped: {ttl_err}")
                     last_refresh_time = current_time
 
                 payload = {
                     "camera_id": self.camera_id,
                     "location_id": location_id,
                     "timestamp": current_time,
-                    "frame_width": meta["new_w"],
-                    "frame_height": meta["new_h"],
+                    "frame_width": orig_w,
+                    "frame_height": orig_h,
+                    "coordinate_space": "original",
                     "tracks": track_data,
-                    "count": len(track_data)
+                    "count": len(track_data),
+                    "status": "streaming",
                 }
 
-                if track_data:
-                    self.publisher.publish("tracking_events", payload)
+                should_publish = bool(track_data) or had_tracks_prev_frame or (
+                    current_time - last_empty_publish_time >= 1.0
+                )
+                if should_publish:
+                    try:
+                        self.publisher.publish("tracking_events", payload)
+                        if not track_data:
+                            last_empty_publish_time = current_time
+                    except Exception as pub_err:
+                        if current_time - last_redis_warn_time >= 5.0:
+                            logging.warning(f"[Redis] Publish tracking_events failed (continuing): {pub_err}")
+                            last_redis_warn_time = current_time
+
+                had_tracks_prev_frame = bool(track_data)
 
                 # Keep real-time snapshot in Redis key for instant O(1) polling by FE
                 try:
@@ -248,13 +293,40 @@ class StreamProcessor:
                         ex=10
                     )
                 except Exception as cache_err:
-                    logging.debug(f"[Redis] Failed to cache live_tracks: {cache_err}")
+                    if current_time - last_redis_warn_time >= 5.0:
+                        logging.debug(f"[Redis] Failed to cache live_tracks: {cache_err}")
+                        last_redis_warn_time = current_time
 
-                # Draw tracking boxes
+                # Draw tracking boxes on internal letterboxed preview frame
                 frame = draw_tracks(frame, valid_tracks)
+
+            if stream_disconnected and self.camera_id:
+                disconnected_payload = {
+                    "camera_id": self.camera_id,
+                    "location_id": location_id,
+                    "timestamp": time.time(),
+                    "frame_width": int(meta.get("original_w") or 1920) if meta else 1920,
+                    "frame_height": int(meta.get("original_h") or 1080) if meta else 1080,
+                    "coordinate_space": "original",
+                    "tracks": [],
+                    "count": 0,
+                    "status": "disconnected",
+                }
+                try:
+                    self.publisher.publish("tracking_events", disconnected_payload)
+                except Exception:
+                    pass
+                try:
+                    self.publisher.redis_client.set(
+                        f"live_tracks:{self.camera_id}",
+                        json.dumps(disconnected_payload),
+                        ex=30,
+                    )
+                except Exception:
+                    pass
         except Exception as e:
-            logging.exception("Critical error in process_stream")
-            raise Exception(f"Error processing stream {url_rtsp}: {str(e)}")
+            logging.exception(f"Critical error in process_stream for {safe_url}")
+            raise Exception(f"Error processing stream {safe_url}: {str(e)}")
         finally:
             if self.stream_reader:
                 self.stream_reader.stop()

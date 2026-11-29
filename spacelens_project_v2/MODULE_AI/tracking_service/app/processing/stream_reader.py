@@ -1,12 +1,17 @@
-import threading
+from collections import deque
 import logging
+import threading
 import time
+from typing import Optional
+
 import cv2
 import numpy as np
-from collections import deque
-from app.utils.path_utils import resolve_path
+
+from app.config import settings
+from app.utils.capture_utils import open_video_capture
 from app.utils.connection_utils import handle_reconnect
 from app.utils.image_utils import letterbox
+from app.utils.path_utils import SourceTarget, mask_source_uri, normalize_source_uri
 
 
 class StreamReader:
@@ -16,24 +21,37 @@ class StreamReader:
         self._deque: deque = deque(maxlen=queue_size)
         self._cond = threading.Condition(threading.Lock())
 
-        self.cap: cv2.VideoCapture | None = None
+        self.cap: Optional[cv2.VideoCapture] = None
         self.running = False
-        self._read_thread: threading.Thread | None = None
+        self._read_thread: Optional[threading.Thread] = None
+        self._stop_event: Optional[threading.Event] = None
+        self._source_type = "VIDEO_FILE"
         self._is_rtsp = False
+        self._masked_uri = ""
 
-    def start_read(self, source_uri: str) -> None:
+    def start_read(
+        self,
+        source_uri: str,
+        stream_source_type: Optional[str] = None,
+        stop_event: Optional[threading.Event] = None,
+    ) -> None:
         if not source_uri:
             raise ValueError("source_uri is required.")
-        self._is_rtsp = source_uri.startswith("rtsp://") or source_uri.startswith("rtsps://")
+
+        _, self._source_type, open_target = normalize_source_uri(source_uri, stream_source_type)
+        self._is_rtsp = self._source_type == "RTSP"
+        self._stop_event = stop_event
+        self._masked_uri = mask_source_uri(source_uri) or str(open_target)
+
         self.running = True
         self._read_thread = threading.Thread(
             target=self._read_loop,
-            args=(source_uri,),
-            name=f"StreamReader-{source_uri[:30]}",
+            args=(source_uri, open_target),
+            name=f"StreamReader-{self._source_type}",
             daemon=True,
         )
         self._read_thread.start()
-        logging.info(f"[StreamReader] Thread started: {source_uri[:60]}")
+        logging.info(f"[StreamReader] Thread started ({self._source_type}): {self._masked_uri[:80]}")
 
     def get_frame(self, timeout: float = 1.0) -> tuple:
         with self._cond:
@@ -45,6 +63,8 @@ class StreamReader:
 
     def stop(self) -> None:
         self.running = False
+        if self._stop_event is not None:
+            self._stop_event.set()
         with self._cond:
             self._cond.notify_all()
         if self._read_thread:
@@ -52,45 +72,36 @@ class StreamReader:
         self._drain_deque()
         logging.info("[StreamReader] Stopped and deque cleared.")
 
-    def _open_capture(self, source_uri: str) -> cv2.VideoCapture | None:
-
-        if not self._is_rtsp:
-            cap = cv2.VideoCapture(source_uri)
-            if cap.isOpened():
-                return cap
-            logging.error(f"[StreamReader] Cannot open file: {source_uri}")
-            return None
-
-        # RTSP: thử GStreamer trước
-        build_info = cv2.getBuildInformation()
-        has_gst = (
-            "GStreamer:" in build_info
-            and "YES" in build_info.split("GStreamer:")[1].split("\n")[0]
-        )
-        if has_gst:
-            gst = (
-                f"rtspsrc location={source_uri} latency=100 ! "
-                f"rtph264depay ! h264parse ! decodebin ! "
-                f"videoconvert ! video/x-raw,format=BGR ! "
-                f"appsink drop=true max-buffers=1"
+    def _open_capture(self, source_target: SourceTarget) -> Optional[cv2.VideoCapture]:
+        if self._is_rtsp:
+            build_info = cv2.getBuildInformation()
+            has_gst = (
+                "GStreamer:" in build_info
+                and "YES" in build_info.split("GStreamer:")[1].split("\n")[0]
             )
-            cap = cv2.VideoCapture(gst, cv2.CAP_GSTREAMER)
-            if cap.isOpened():
-                logging.info("[StreamReader] GStreamer pipeline opened.")
-                return cap
-            logging.warning("[StreamReader] GStreamer failed, falling back to default.")
+            if has_gst:
+                gst = (
+                    f"rtspsrc location={source_target} latency=100 ! "
+                    f"rtph264depay ! h264parse ! decodebin ! "
+                    f"videoconvert ! video/x-raw,format=BGR ! "
+                    f"appsink drop=true max-buffers=1"
+                )
+                cap = cv2.VideoCapture(gst, cv2.CAP_GSTREAMER)
+                if cap.isOpened():
+                    logging.info("[StreamReader] GStreamer pipeline opened.")
+                    return cap
+                cap.release()
+                logging.warning("[StreamReader] GStreamer failed, falling back to FFmpeg.")
 
-        # RTSP: Use cv2.CAP_FFMPEG for fast and reliable connection on Windows
-        cap = cv2.VideoCapture(source_uri, cv2.CAP_FFMPEG)
-        if cap.isOpened():
-            logging.info("[StreamReader] cv2.CAP_FFMPEG capture opened.")
-            return cap
-
-        cap = cv2.VideoCapture(source_uri)
-        if cap.isOpened():
-            return cap
-        logging.error(f"[StreamReader] Cannot open RTSP: {source_uri}")
-        return None
+        cap = open_video_capture(
+            source_target,
+            self._source_type,
+            open_timeout_ms=settings.OPENCV_OPEN_TIMEOUT_MS,
+            read_timeout_ms=settings.OPENCV_READ_TIMEOUT_MS,
+        )
+        if cap is None:
+            logging.error(f"[StreamReader] Cannot open {self._source_type}: {self._masked_uri}")
+        return cap
 
     def _get_video_fps(self, cap=None) -> float:
         c = cap if cap is not None else self.cap
@@ -108,73 +119,91 @@ class StreamReader:
         with self._cond:
             self._deque.clear()
 
-    def _read_loop(self, source_uri: str) -> None:
-        input_source = resolve_path(source_uri, self._is_rtsp)
-        self.cap = self._open_capture(input_source)
+    def _should_continue(self) -> bool:
+        if not self.running:
+            return False
+        if self._stop_event is not None and self._stop_event.is_set():
+            return False
+        return True
 
-        if self.cap is None:
-            self.running = False
-            with self._cond:
-                self._cond.notify_all()
-            return
+    def _read_loop(self, source_uri: str, open_target: SourceTarget) -> None:
+        try:
+            self.cap = self._open_capture(open_target)
 
-        fps = self._get_video_fps()
-        frame_interval = 1.0 / fps  
-        logging.info(
-            f"[StreamReader] Source FPS={fps:.1f}, "
-            f"interval={frame_interval*1000:.1f}ms, "
-            f"queue_size={self.queue_size}"
-        )
+            if self.cap is None:
+                self.running = False
+                return
 
-        _fail_count = 0
-        _backoff = 2.0  
-
-        while self.running:
-            t_start = time.monotonic()
-            ret, frame = self.cap.read()
-
-            if not ret:
-                success, _fail_count, _backoff, new_interval, new_cap = handle_reconnect(
-                    self._is_rtsp,
-                    input_source,
-                    _fail_count,
-                    _backoff,
-                    self.cap,
-                    self._open_capture,
-                    self._get_video_fps
-                )
-                self.cap = new_cap
-                if not success:
-                    self.running = False
-                    break
-                if new_interval > 0:
-                    frame_interval = new_interval
-                continue
+            fps = self._get_video_fps()
+            frame_interval = 1.0 / fps
+            logging.info(
+                f"[StreamReader] Source FPS={fps:.1f}, "
+                f"interval={frame_interval*1000:.1f}ms, "
+                f"queue_size={self.queue_size}"
+            )
 
             _fail_count = 0
-            processed, meta = letterbox(frame, self.target_size)
-            if processed is not None:
-                self._push_frame(processed, meta)
+            _backoff = 2.0
+            _reconnect_state = {"attempts": 0}
 
-            self._throttle_file(t_start, frame_interval)
+            while self._should_continue():
+                t_start = time.monotonic()
+                if self.cap is not None:
+                    ret, frame = self.cap.read()
+                else:
+                    ret, frame = False, None
 
-        self._release_resources(source_uri)
+                if not ret or frame is None:
+                    success, _fail_count, _backoff, new_interval, new_cap = handle_reconnect(
+                        self._is_rtsp,
+                        open_target,
+                        _fail_count,
+                        _backoff,
+                        self.cap,
+                        self._open_capture,
+                        self._get_video_fps,
+                        stop_event=self._stop_event,
+                        reconnect_state=_reconnect_state,
+                        max_reconnect_attempts=settings.STREAM_MAX_RECONNECT_ATTEMPTS,
+                        source_type=self._source_type,
+                    )
+                    self.cap = new_cap
+                    if not success:
+                        self.running = False
+                        break
+                    if new_interval > 0:
+                        frame_interval = new_interval
+                    continue
 
+                _fail_count = 0
+                _backoff = 2.0
+                _reconnect_state["attempts"] = 0
+                processed, meta = letterbox(frame, self.target_size)
+                if processed is not None:
+                    self._push_frame(processed, meta)
 
+                self._throttle_file(t_start, frame_interval)
+        finally:
+            self._release_resources(source_uri)
 
     def _throttle_file(self, t_start: float, frame_interval: float) -> None:
-        if not self._is_rtsp:
+        if self._source_type == "VIDEO_FILE":
             elapsed = time.monotonic() - t_start
             sleep_time = frame_interval - elapsed
             if sleep_time > 0:
-                time.sleep(sleep_time)
+                if self._stop_event is not None:
+                    self._stop_event.wait(sleep_time)
+                else:
+                    time.sleep(sleep_time)
 
     def _release_resources(self, source_uri: str) -> None:
-        if self.cap:
-            self.cap.release()
+        if self.cap is not None:
+            try:
+                self.cap.release()
+            except Exception:
+                pass
             self.cap = None
-            logging.info(f"[StreamReader] Capture released: {source_uri[:60]}")
+            logging.info(f"[StreamReader] Capture released: {self._masked_uri[:80]}")
 
         with self._cond:
             self._cond.notify_all()
-

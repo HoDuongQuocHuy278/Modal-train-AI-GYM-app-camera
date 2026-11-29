@@ -18,6 +18,8 @@ class TrackingEventSchema(BaseModel):
     camera_id: str
     location_id: str | None = None
     timestamp: float
-    frame_width: int
-    frame_height: int
+    frame_width: int = Field(gt=0)
+    frame_height: int = Field(gt=0)
+    coordinate_space: str | None = None
+    status: str | None = None
     tracks: list[TrackItem]

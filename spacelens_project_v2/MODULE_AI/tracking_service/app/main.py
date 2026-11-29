@@ -2,12 +2,15 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI, APIRouter, status, HTTPException
 from app.utils.exception_handle import global_exception_handler, http_exception_handler
 from app.startup import run_startup_checks
-from app.api.v1.tracking_router import router_tracking
+from app.api.v1.tracking_router import router_tracking, shutdown_all_streams
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     run_startup_checks()
-    yield
+    try:
+        yield
+    finally:
+        shutdown_all_streams()
 
 app = FastAPI(
     title="AI Module API",

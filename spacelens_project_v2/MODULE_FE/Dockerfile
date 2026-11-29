@@ -9,6 +9,15 @@ COPY package*.json ./
 RUN npm ci
 
 COPY . .
+
+# Vite embeds VITE_* variables at build time; default to same-origin Nginx reverse proxy paths in Docker
+ARG VITE_API_BASE_URL=/api/v1
+ARG VITE_AI_BASE_URL=/ai-api/api/v1
+ARG VITE_API_TIMEOUT=15000
+ENV VITE_API_BASE_URL=${VITE_API_BASE_URL}
+ENV VITE_AI_BASE_URL=${VITE_AI_BASE_URL}
+ENV VITE_API_TIMEOUT=${VITE_API_TIMEOUT}
+
 RUN npm run build
 
 # Stage 2: Production Nginx Server
@@ -17,17 +26,7 @@ FROM nginx:alpine AS runner
 RUN apk update && apk upgrade --no-cache
 
 COPY --from=builder /app/dist /usr/share/nginx/html
-
-# Nginx configuration for Single Page Application routing
-RUN echo 'server { \
-    listen 80; \
-    server_name localhost; \
-    location / { \
-        root /usr/share/nginx/html; \
-        index index.html index.htm; \
-        try_files $uri $uri/ /index.html; \
-    } \
-}' > /etc/nginx/conf.d/default.conf
+COPY nginx.conf /etc/nginx/conf.d/default.conf
 
 EXPOSE 80
 

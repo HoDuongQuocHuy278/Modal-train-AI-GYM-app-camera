@@ -5,11 +5,21 @@ import {
   IsEnum,
   IsOptional,
   IsNumber,
+  IsBoolean,
   Min,
   Max,
   ValidateNested,
+  ValidateIf,
 } from 'class-validator';
 import { Type } from 'class-transformer';
+import {
+  CAMERA_CODECS,
+  CAMERA_ORIENTATIONS,
+  CAMERA_STATUSES,
+  CameraStatusType,
+  STREAM_SOURCE_TYPES,
+  StreamSourceType,
+} from '../constants/camera.constants';
 
 export class ResolutionDto {
   @ApiProperty({ example: 1920, description: 'Frame width in pixels' })
@@ -21,6 +31,21 @@ export class ResolutionDto {
   @IsNumber()
   @Min(1)
   height: number;
+}
+
+export class AiProcessInfoDto {
+  @ApiPropertyOptional({ example: 12345, description: 'OS PID of running AI worker' })
+  @IsOptional()
+  @IsNumber()
+  process_id?: number;
+
+  @ApiPropertyOptional({ description: 'Timestamp when AI worker started' })
+  @IsOptional()
+  started_at?: Date | string;
+
+  @ApiPropertyOptional({ description: 'Timestamp when AI worker stopped' })
+  @IsOptional()
+  stopped_at?: Date | string;
 }
 
 export class CreateCameraDto {
@@ -51,15 +76,15 @@ export class CreateCameraDto {
 
   @ApiProperty({
     example: 'RTSP',
-    enum: ['RTSP', 'VIDEO_FILE', 'WEBCAM'],
+    enum: STREAM_SOURCE_TYPES,
     description: 'Video feed source type',
   })
-  @IsEnum(['RTSP', 'VIDEO_FILE', 'WEBCAM'])
-  stream_source_type: 'RTSP' | 'VIDEO_FILE' | 'WEBCAM';
+  @IsEnum(STREAM_SOURCE_TYPES)
+  stream_source_type: StreamSourceType;
 
   @ApiProperty({
-    example: 'rtsp://admin:password123@192.168.1.100:554/live',
-    description: 'RTSP feed stream URL',
+    example: 'rtsp://192.168.1.100:554/live',
+    description: 'RTSP URL, VIDEO_FILE path, or WEBCAM index',
   })
   @IsString()
   @IsNotEmpty({ message: 'url_rtsp must not be empty' })
@@ -79,34 +104,78 @@ export class CreateCameraDto {
 
   @ApiPropertyOptional({
     example: 'H264',
-    enum: ['H264', 'H265', 'MJPEG'],
+    enum: CAMERA_CODECS,
     default: 'H264',
   })
-  @IsEnum(['H264', 'H265', 'MJPEG'])
+  @IsEnum(CAMERA_CODECS)
   @IsOptional()
   codec?: 'H264' | 'H265' | 'MJPEG' = 'H264';
 
   @ApiPropertyOptional({
     example: 'ANGLED',
-    enum: ['CEILING', 'WALL', 'ANGLED'],
+    enum: CAMERA_ORIENTATIONS,
     default: 'ANGLED',
   })
-  @IsEnum(['CEILING', 'WALL', 'ANGLED'])
+  @IsEnum(CAMERA_ORIENTATIONS)
   @IsOptional()
   orientation?: 'CEILING' | 'WALL' | 'ANGLED' = 'ANGLED';
 
-  @ApiPropertyOptional({ example: 'READY', enum: ['INACTIVE', 'READY'] })
-  @IsEnum(['INACTIVE', 'READY'])
+  @ApiPropertyOptional({ example: 'READY', enum: CAMERA_STATUSES })
+  @IsEnum(CAMERA_STATUSES)
   @IsOptional()
-  status?: 'INACTIVE' | 'READY' = 'READY';
+  status?: CameraStatusType = 'READY';
 
   @ApiPropertyOptional({ description: 'Snapshot image URL / Base64' })
   @IsString()
   @IsOptional()
   snapshot_url?: string;
 
-  @ApiPropertyOptional({ description: 'AI Process tracking info' })
+  @ApiPropertyOptional({ description: 'Last error message reported by stream/probe', nullable: true })
   @IsOptional()
-  ai_process_info?: any;
+  @ValidateIf((_, value) => value !== null && value !== undefined)
+  @IsString()
+  last_error_message?: string | null;
+
+  @ApiPropertyOptional({
+    type: AiProcessInfoDto,
+    nullable: true,
+    description: 'AI Process tracking info (pass null to clear)',
+  })
+  @IsOptional()
+  @ValidateIf((_, value) => value !== null && value !== undefined)
+  @ValidateNested()
+  @Type(() => AiProcessInfoDto)
+  ai_process_info?: AiProcessInfoDto | null;
+
+  @ApiPropertyOptional({ default: true })
+  @IsOptional()
+  @IsBoolean()
+  is_active?: boolean;
 }
 
+export class TestCameraConnectionDto {
+  @ApiProperty({
+    example: 'rtsp://192.168.1.100:554/live',
+    description: 'RTSP URL, VIDEO_FILE path, or WEBCAM index to probe',
+  })
+  @IsString()
+  @IsNotEmpty({ message: 'Vui lòng nhập đường dẫn nguồn camera' })
+  url_rtsp: string;
+
+  @ApiPropertyOptional({ enum: STREAM_SOURCE_TYPES, default: 'RTSP' })
+  @IsOptional()
+  @IsEnum(STREAM_SOURCE_TYPES)
+  stream_source_type?: StreamSourceType;
+
+  @ApiPropertyOptional({ example: 6, minimum: 1, maximum: 20 })
+  @IsOptional()
+  @IsNumber()
+  @Min(1)
+  @Max(20)
+  timeout_sec?: number;
+
+  @ApiPropertyOptional({ default: false })
+  @IsOptional()
+  @IsBoolean()
+  include_snapshot?: boolean;
+}

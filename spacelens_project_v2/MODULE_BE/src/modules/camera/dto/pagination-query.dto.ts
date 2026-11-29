@@ -8,6 +8,7 @@ import {
   IsIn,
 } from 'class-validator';
 import { Type } from 'class-transformer';
+import { CAMERA_STATUSES, CameraStatusType } from '../constants/camera.constants';
 
 export class PaginationQueryDto {
   @ApiPropertyOptional({
@@ -23,18 +24,18 @@ export class PaginationQueryDto {
   page?: number = 1;
 
   @ApiPropertyOptional({
-    description: 'Number of records per page (max 100)',
-    example: 10,
-    default: 10,
+    description: 'Number of records per page (max 200)',
+    example: 24,
+    default: 24,
     minimum: 1,
-    maximum: 100,
+    maximum: 200,
   })
   @IsOptional()
   @Type(() => Number)
   @IsInt()
   @Min(1)
-  @Max(100)
-  limit?: number = 10;
+  @Max(200)
+  limit?: number = 24;
 
   @ApiPropertyOptional({
     description: 'Search keyword matching camera name or camera code',
@@ -43,6 +44,14 @@ export class PaginationQueryDto {
   @IsOptional()
   @IsString()
   search?: string;
+
+  @ApiPropertyOptional({
+    description: 'Filter by physical location / floor identifier',
+    example: 'Tầng L1',
+  })
+  @IsOptional()
+  @IsString()
+  location_id?: string;
 
   @ApiPropertyOptional({
     description: 'Field name to sort by',
@@ -65,9 +74,9 @@ export class PaginationQueryDto {
 
   @ApiPropertyOptional({
     description: 'Filter by operational status',
-    enum: ['READY', 'INACTIVE'],
+    enum: CAMERA_STATUSES,
   })
   @IsOptional()
-  @IsIn(['READY', 'INACTIVE'])
-  status?: 'READY' | 'INACTIVE';
+  @IsIn([...CAMERA_STATUSES])
+  status?: CameraStatusType;
 }

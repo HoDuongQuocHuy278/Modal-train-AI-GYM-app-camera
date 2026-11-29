@@ -1,7 +1,11 @@
 import time
 
 from app.communication.redis_producer import RedisProducer
-from app.schemas.analytics_event import ZoneEventPayload, DwellEventPayload, HeatmapEventPayload
+from app.schemas.analytics_event import (
+    DwellEventPayload,
+    HeatmapEventPayload,
+    ZoneEventPayload,
+)
 
 
 class EventDispatcher:
@@ -24,12 +28,20 @@ class EventDispatcher:
 
     def dispatch(self, event) -> None:
         if isinstance(event, ZoneEventPayload):
-            self._producer.publish(self._zone_stream, event.model_dump())
+            payload = event.model_dump()
+            self._producer.publish(self._zone_stream, payload)
+            if hasattr(self._producer, "record_recent_event"):
+                self._producer.record_recent_event(event.camera_id, payload)
         elif isinstance(event, DwellEventPayload):
-            if event.event_type == "dwell_ping":
-                self._producer.publish(self._dwell_ping_stream, event.model_dump())
-            else:
-                self._producer.publish(self._dwell_stream, event.model_dump())
+            payload = event.model_dump()
+            stream = (
+                self._dwell_ping_stream
+                if event.event_type == "dwell_ping"
+                else self._dwell_stream
+            )
+            self._producer.publish(stream, payload)
+            if hasattr(self._producer, "record_recent_event"):
+                self._producer.record_recent_event(event.camera_id, payload)
         elif isinstance(event, HeatmapEventPayload):
             self._dispatch_heatmap(event)
         else:

@@ -11,16 +11,31 @@ async function bootstrap() {
   
   const configService = app.get(ConfigService);
   const prefixApi = configService.get<string>('app.prefixApi')
-  const port = configService.get<number>('PORT') || 3000;
+  const port = Number(configService.get('PORT')) || configService.get<number>('app.port') || 3500;
   const nodeEnv = configService.get<string>('NODE_ENV') || 'development';
   if(prefixApi){
     app.setGlobalPrefix(prefixApi)
   }
   // 1. Enable CORS
-  const allowedOrigins = [
+  const rawOrigins = [
     configService.get<string>('frontEnd.production'),
     configService.get<string>('frontEnd.dev'),
   ].filter(Boolean) as string[];
+  const allowedOrigins = Array.from(
+    new Set(
+      rawOrigins.flatMap((origin) => {
+        const trimmed = origin.trim();
+        if (!trimmed) return [];
+        if (trimmed.includes('localhost')) {
+          return [trimmed, trimmed.replace('localhost', '127.0.0.1')];
+        }
+        if (trimmed.includes('127.0.0.1')) {
+          return [trimmed, trimmed.replace('127.0.0.1', 'localhost')];
+        }
+        return [trimmed];
+      }),
+    ),
+  );
   app.enableCors({
     origin: allowedOrigins.length > 0 ? allowedOrigins : '*', 
     credentials: true, 

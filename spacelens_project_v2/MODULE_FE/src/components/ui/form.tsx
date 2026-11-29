@@ -6,19 +6,33 @@ interface FormFieldProps {
   label: string;
   required?: boolean;
   helper?: string;
+  error?: string;
   className?: string;
   children: React.ReactNode;
 }
 
-export function FormField({ label, required, helper, className, children }: FormFieldProps) {
+export function FormField({
+  label,
+  required,
+  helper,
+  error,
+  className,
+  children,
+}: FormFieldProps) {
   return (
     <div className={cn('form-group', className)}>
       <label className="form-label">
         {label}
-        {required && <span className="text-cyan-500 ml-0.5">*</span>}
+        {required && <span className="text-[var(--red)] ml-0.5">*</span>}
       </label>
       {children}
-      {helper && <span className="form-helper">{helper}</span>}
+      {error ? (
+        <span className="field-error" role="alert">
+          {error}
+        </span>
+      ) : (
+        helper && <span className="form-helper">{helper}</span>
+      )}
     </div>
   );
 }
@@ -27,17 +41,26 @@ export function FormField({ label, required, helper, className, children }: Form
 interface FormInputProps extends React.InputHTMLAttributes<HTMLInputElement> {
   mono?: boolean;
   uppercase?: boolean;
+  hasError?: boolean;
 }
 
-export function FormInput({ mono, uppercase, className, ...props }: FormInputProps) {
+export function FormInput({
+  mono,
+  uppercase,
+  hasError,
+  className,
+  ...props
+}: FormInputProps) {
   return (
     <input
       className={cn(
         'form-input',
         mono && 'font-mono',
         uppercase && 'uppercase',
-        className
+        hasError && 'border-[var(--red)]',
+        className,
       )}
+      aria-invalid={hasError ? true : undefined}
       {...props}
     />
   );
@@ -64,7 +87,7 @@ interface FormSectionHeaderProps {
 
 export function FormSectionHeader({ icon, title }: FormSectionHeaderProps) {
   return (
-    <div className="flex items-center gap-2 pb-2 border-b border-[var(--color-border)] text-xs font-semibold text-[var(--color-primary)]">
+    <div className="flex items-center gap-2 pb-2 border-b border-[var(--line)] text-xs font-semibold text-[var(--ink)]">
       {icon}
       <span>{title}</span>
     </div>

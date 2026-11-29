@@ -37,7 +37,7 @@ export class TransformInterceptor<T> implements NestInterceptor<
           success: true,
           statusCode: statusCode,
           message: data?.message || "",
-          data: data?.data || data,
+          data: data?.data !== undefined ? data.data : data,
           meta: data?.meta || {},
           timestamp,
         };

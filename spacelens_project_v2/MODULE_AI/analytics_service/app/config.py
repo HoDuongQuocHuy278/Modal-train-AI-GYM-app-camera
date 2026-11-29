@@ -11,7 +11,7 @@ class Settings(BaseSettings):
     BYTETRACK_CONFIG_PATH: str = "app/configs/bytetrack.config.yaml"
     
     # Port configuration from .env
-    AI_PORT: int = 8000
+    AI_PORT: int = 8500
     
     # Redis configuration from .env
     REDIS_URL: str = "redis://localhost:6379/0"
@@ -26,9 +26,20 @@ class Settings(BaseSettings):
     REDIS_INPUT_CONSUMER: str = "consumer-1"
 
     # Zone data source (MODULE_BE `zone` domain), fetched over HTTP + cached with TTL
-    ZONE_API_URL: str = "http://localhost:3003"
+    ZONE_API_URL: str = "http://localhost:3500/api/v1"
+    BACKEND_API_URL: str | None = None
+    PREFIX_API: str = "api/v1"
     ZONE_API_TIMEOUT_SEC: float = 3.0
+    ZONE_API_MAX_RETRIES: int = 2
+    ZONE_API_RETRY_BACKOFF_SEC: float = 0.3
     ZONE_CACHE_TTL_SEC: float = 30.0
+    ZONE_CACHE_ERROR_RETRY_SEC: float = 5.0
+
+    # Tracking exit & Redis resiliency settings
+    TRACK_EXIT_TIMEOUT_SEC: float = 5.0
+    DWELL_PING_COOLDOWN_SEC: float = 10.0
+    REDIS_RECONNECT_INITIAL_SEC: float = 1.0
+    REDIS_RECONNECT_MAX_SEC: float = 10.0
 
     # Redis Streams published to (consumed by MODULE_BE later)
     REDIS_ZONE_EVENT_STREAM: str = "zone_analysis_event_channel"

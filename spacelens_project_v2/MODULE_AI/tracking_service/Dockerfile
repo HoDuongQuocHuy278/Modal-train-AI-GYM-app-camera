@@ -18,6 +18,9 @@ COPY app/ ./app/
 COPY run.py .
 COPY weights/ ./weights/
 
+ARG AI_PORT=8000
+ENV AI_PORT=${AI_PORT}
+ENV APP_ENV=production
 ENV RELOAD=false
 
 EXPOSE ${AI_PORT}

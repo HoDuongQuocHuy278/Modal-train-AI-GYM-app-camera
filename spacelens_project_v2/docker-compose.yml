@@ -1,5 +1,5 @@
-version: '3.9'
 name: spacelens
+
 networks:
   spacelens-net:
     driver: bridge
@@ -9,14 +9,18 @@ volumes:
   redis-data:
 
 services:
-
   redis:
     image: redis:7.2-alpine
     container_name: spacelens-redis
     ports:
-      - "6379:6379"
+      - "${REDIS_PORT:-6579}:6379"
     volumes:
       - redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
     networks:
       - spacelens-net
     restart: unless-stopped
@@ -26,19 +30,39 @@ services:
       context: ./MODULE_BE
       dockerfile: Dockerfile
     container_name: spacelens-be
-    env_file: .env
+    env_file:
+      - path: .env
+        required: false
     environment:
       - NODE_ENV=${NODE_ENV:-production}
-      - PORT=${PORT:-3000}
-      - MONGODB_URI=${MONGODB_URI}
+      - PORT=3000
+      - MONGODB_URI=${MONGODB_URI:-mongodb://host.docker.internal:27017/spacelens}
       - REDIS_URL=redis://redis:6379
-      - JWT_SECRET=${JWT_SECRET}
+      - JWT_SECRET=${JWT_SECRET:-change-me-in-env}
       - PREFIX_API=${PREFIX_API:-api/v1}
       - SWAGGER_PATH=${SWAGGER_PATH:-docs}
+      - AI_BASE_URL=http://ai-tracking:8000
+      - FRONTEND_URL_PRODUCTION=${FRONTEND_URL_PRODUCTION:-http://localhost:5573}
+      - FRONTEND_URL_DEV=${FRONTEND_URL_DEV:-http://localhost:5573}
     ports:
-      - "${PORT:-3000}:${PORT:-3000}"
+      - "${PORT:-3500}:3000"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     depends_on:
-      - redis
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "node",
+          "-e",
+          "fetch('http://127.0.0.1:3000/'+(process.env.PREFIX_API||'api/v1')+'/healthy').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))",
+        ]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
     networks:
       - spacelens-net
     restart: unless-stopped
@@ -47,17 +71,40 @@ services:
     build:
       context: ./MODULE_AI/tracking_service
       dockerfile: Dockerfile
+      args:
+        AI_PORT: 8000
     container_name: ai-tracking-services
-    env_file: .env
+    env_file:
+      - path: .env
+        required: false
     environment:
-      - AI_PORT=${AI_PORT}
-      - REDIS_URL=redis://redis:6379
+      - APP_ENV=${NODE_ENV:-production}
+      - NODE_ENV=${NODE_ENV:-production}
+      - RELOAD=false
+      - AI_PORT=8000
+      - REDIS_URL=redis://redis:6379/0
+      - PROBE_TIMEOUT_SEC=${PROBE_TIMEOUT_SEC:-6.0}
+      - OPENCV_OPEN_TIMEOUT_MS=${OPENCV_OPEN_TIMEOUT_MS:-5000}
+      - OPENCV_READ_TIMEOUT_MS=${OPENCV_READ_TIMEOUT_MS:-5000}
     ports:
-      - "${AI_PORT}:${AI_PORT}"
+      - "${AI_PORT:-8500}:8000"
     volumes:
       - ./MODULE_AI/storage:/app/storage:ro
     depends_on:
-      - redis
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/v1/health', timeout=3)",
+        ]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
     networks:
       - spacelens-net
     restart: unless-stopped
@@ -66,29 +113,43 @@ services:
     build:
       context: ./MODULE_AI/analytics_service
       dockerfile: Dockerfile
-    container_name: ai-analytics-analytics
-    env_file: .env
+    container_name: ai-analytics-service
+    env_file:
+      - path: .env
+        required: false
     environment:
-      - REDIS_URL=redis://redis:6379
+      - REDIS_URL=redis://redis:6379/0
+      - ZONE_API_URL=http://module-be:3000/${PREFIX_API:-api/v1}
     depends_on:
-      - redis
+      redis:
+        condition: service_healthy
+      module-be:
+        condition: service_healthy
     networks:
       - spacelens-net
-    restart: unless-stopped 
-
+    restart: unless-stopped
 
   module-fe:
     build:
       context: ./MODULE_FE
       dockerfile: Dockerfile
+      args:
+        VITE_API_BASE_URL: ${VITE_API_BASE_URL:-/api/v1}
+        VITE_AI_BASE_URL: ${VITE_AI_BASE_URL:-/ai-api/api/v1}
+        VITE_API_TIMEOUT: ${VITE_API_TIMEOUT:-15000}
     container_name: spacelens-fe
-    env_file: ./MODULE_FE/.env
-    environment:
-      - VITE_API_BASE_URL=${VITE_API_BASE_URL}
     ports:
-      - "${FE_PORT:-5173}:5173"
+      - "${FE_PORT:-5573}:80"
     depends_on:
-      - module-be
+      module-be:
+        condition: service_healthy
+      ai-tracking:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O - http://127.0.0.1/healthz | grep -q ok || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
     networks:
       - spacelens-net
     restart: unless-stopped

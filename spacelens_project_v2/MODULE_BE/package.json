@@ -38,6 +38,7 @@
     "@types/jest": "^30.0.0",
     "@types/node": "^22.10.5",
     "jest": "^30.5.1",
+    "mongodb-memory-server": "^11.4.0",
     "ts-jest": "^29.4.12",
     "ts-node": "^10.9.2",
     "tsx": "^4.19.2",

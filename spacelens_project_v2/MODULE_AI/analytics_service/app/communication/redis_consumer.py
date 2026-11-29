@@ -5,27 +5,43 @@ logger = logging.getLogger("AnalyticsService.RedisConsumer")
 
 
 class RedisConsumer:
-    def __init__(self, stream: str, group: str, consumer_name: str, block_ms: int = 500, count: int = 1):
+    def __init__(
+        self,
+        stream: str,
+        group: str,
+        consumer_name: str,
+        block_ms: int = 500,
+        count: int = 1,
+    ):
         self.redis_client = redis_client
         self.stream = stream
         self.group = group
         self.consumer_name = consumer_name
-        self.block_ms = block_ms  
+        self.block_ms = block_ms
         self.count = count
-        self._ensure_group()
+        self.ensure_group()
 
-    def _ensure_group(self):
+    def ensure_group(self) -> bool:
         try:
             self.redis_client.xgroup_create(self.stream, self.group, id="0", mkstream=True)
             logger.info(f"Created consumer group {self.group} for stream {self.stream}")
-        except Exception:
-            pass  # Group probably already exists
+            return True
+        except Exception as exc:
+            msg = str(exc)
+            if "BUSYGROUP" in msg:
+                return True
+            logger.warning(f"Cannot ensure Redis consumer group {self.group} yet: {exc}")
+            return False
 
     def read(self):
         messages = self.redis_client.xreadgroup(
-            self.group, self.consumer_name, {self.stream: ">"}, count=self.count, block=self.block_ms
+            self.group,
+            self.consumer_name,
+            {self.stream: ">"},
+            count=self.count,
+            block=self.block_ms,
         )
-        
+
         if not messages:
             return
         for _stream, message_list in messages:

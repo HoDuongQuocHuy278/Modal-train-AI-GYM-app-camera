@@ -1,5 +1,5 @@
 import React from 'react';
-import { Search, Grid, List, Plus } from 'lucide-react';
+import { Grid, List } from 'lucide-react';
 import { ViewMode } from '@/types/ui.types';
 
 interface CameraControlsBarProps {
@@ -12,7 +12,9 @@ interface CameraControlsBarProps {
   viewMode: ViewMode;
   onViewModeChange: (mode: ViewMode) => void;
   locations?: string[];
-  onOpenAddModal: () => void;
+  totalCount?: number;
+  shownCount?: number;
+  onOpenAddModal?: () => void;
 }
 
 export default function CameraControlsBar({
@@ -25,80 +27,97 @@ export default function CameraControlsBar({
   viewMode,
   onViewModeChange,
   locations = [],
-  onOpenAddModal,
+  totalCount = 0,
+  shownCount = 0,
 }: CameraControlsBarProps): React.JSX.Element {
+  const isAllFilter =
+    !searchQuery && locationFilter === 'ALL' && statusFilter === 'ALL';
+
   return (
-    <div className="controls-bar">
-      {/* Search Input */}
-      <div className="search-input-wrapper relative">
-        <Search
-          size={14}
-          className="absolute left-3 top-1/2 -translate-y-1/2 text-[var(--color-secondary)] pointer-events-none"
-        />
-        <input
-          type="text"
-          className="search-input pl-8"
-          placeholder="Search by camera name, code, location or RTSP..."
-          value={searchQuery}
-          onChange={(e) => onSearchChange(e.target.value)}
-        />
-      </div>
+    <section className="panel toolbar">
+      <input
+        type="text"
+        aria-label="Tìm camera"
+        placeholder="Tìm mã camera, tên hoặc khu vực…"
+        value={searchQuery}
+        onChange={(e) => onSearchChange(e.target.value)}
+      />
 
-      {/* Filters & View Switches */}
-      <div className="flex items-center gap-3 flex-wrap">
-        {/* Location Dropdown */}
-        <select
-          className="select-filter"
-          value={locationFilter}
-          onChange={(e) => onLocationFilterChange(e.target.value)}
+      <div className="actions" style={{ flexWrap: 'wrap' }}>
+        <button
+          type="button"
+          className={isAllFilter ? 'active' : ''}
+          aria-pressed={isAllFilter}
+          onClick={() => {
+            onSearchChange('');
+            onLocationFilterChange('ALL');
+            onStatusFilterChange('ALL');
+          }}
         >
-          <option value="ALL">All Locations</option>
-          {locations.map((loc) => (
-            <option key={loc} value={loc}>
-              {loc}
-            </option>
-          ))}
-        </select>
+          Tất cả
+        </button>
 
-        {/* Status Dropdown */}
+        {locations.length > 0 && (
+          <select
+            aria-label="Lọc theo khu vực"
+            className="form-select"
+            style={{ width: 'auto', minHeight: 38, padding: '6px 10px' }}
+            value={locationFilter}
+            onChange={(e) => onLocationFilterChange(e.target.value)}
+          >
+            <option value="ALL">Mọi vị trí</option>
+            {locations.map((loc) => (
+              <option key={loc} value={loc}>
+                {loc}
+              </option>
+            ))}
+          </select>
+        )}
+
         <select
-          className="select-filter"
+          aria-label="Lọc theo trạng thái"
+          className="form-select"
+          style={{ width: 'auto', minHeight: 38, padding: '6px 10px' }}
           value={statusFilter}
           onChange={(e) => onStatusFilterChange(e.target.value)}
         >
-          <option value="ALL">All Statuses</option>
-          <option value="STREAMING">Streaming / Ready</option>
-          <option value="AI_ACTIVE">AI Worker Active</option>
-          <option value="RECONNECTING">Reconnecting / Error</option>
-          <option value="INACTIVE">Inactive</option>
+          <option value="ALL">Mọi trạng thái</option>
+          <option value="AI_ACTIVE">AI đang bật</option>
+          <option value="READY">Sẵn sàng (READY)</option>
+          <option value="STREAMING">Đang phát AI (STREAMING)</option>
+          <option value="STARTING">Đang khởi động (STARTING)</option>
+          <option value="RECONNECTING">Đang kết nối lại (RECONNECTING)</option>
+          <option value="STOPPED">Đã dừng (STOPPED)</option>
+          <option value="ERROR">Lỗi kết nối (ERROR)</option>
+          <option value="INACTIVE">Ngừng hoạt động (INACTIVE)</option>
+          <option value="ARCHIVED">Đã lưu trữ (ARCHIVED)</option>
         </select>
 
-        {/* Grid / List View Toggle */}
-        <div className="view-toggle-group">
+        <div className="flex items-center gap-1">
           <button
             type="button"
-            className={`view-toggle-btn ${viewMode === 'grid' ? 'active' : ''}`}
+            className={viewMode === 'grid' ? 'active' : ''}
+            aria-pressed={viewMode === 'grid'}
             onClick={() => onViewModeChange('grid')}
-            title="Grid Card View"
+            title="Chế độ lưới thẻ"
           >
-            <Grid size={14} />
+            <Grid size={13} />
           </button>
           <button
             type="button"
-            className={`view-toggle-btn ${viewMode === 'list' ? 'active' : ''}`}
+            className={viewMode === 'list' ? 'active' : ''}
+            aria-pressed={viewMode === 'list'}
             onClick={() => onViewModeChange('list')}
-            title="List Table View"
+            title="Chế độ bảng danh sách"
           >
-            <List size={14} />
+            <List size={13} />
           </button>
         </div>
 
-        {/* Add Camera Button (Primary Accent) */}
-        <button type="button" className="btn btn-primary" onClick={onOpenAddModal}>
-          <Plus size={14} />
-          <span>Add Camera</span>
-        </button>
+        <span className="tag good">
+          {totalCount} thiết bị · Hiển thị {shownCount}
+        </span>
       </div>
-    </div>
+    </section>
   );
 }

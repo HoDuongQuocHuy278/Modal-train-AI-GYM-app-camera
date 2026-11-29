@@ -1,378 +1,788 @@
 import React, { useState, useEffect, useRef, useMemo, useCallback } from 'react';
 import {
-  Layers,
-  Maximize2,
-  Minimize2,
-  Plus,
   Trash2,
-  Save,
-  RefreshCw,
-  Play,
-  Square,
-  AlertTriangle,
-  Users,
-  CheckCircle2,
-  Radio,
-  Eye,
-  Sliders,
-  Sparkles,
-  Camera as CameraIcon,
-  HelpCircle,
   Bot,
   User,
-  Shield,
   Lock,
-  ExternalLink,
-  Footprints,
-  TrendingUp,
-  MapPin,
-  Activity,
+  Grid3X3,
+  Undo2,
+  Check,
+  X,
+  ChevronDown,
 } from 'lucide-react';
 import { useAppDispatch, useAppSelector } from '@/store';
-import { fetchCameras, updateCamera } from '@/store/thunks/camera.thunk';
-import { optimisticUpdateCamera } from '@/store/slices/cameraSlice';
+import { fetchCameras, startCameraAi, stopCameraAi } from '@/store/thunks/camera.thunk';
 import { Camera } from '@/types/camera.types';
-import { Zone, ZonePoint, LiveTrackingData, ZoneOccupancyState, ZoneEventLog } from '@/types/zone.types';
+import {
+  getCameraLiveProxyUrl,
+  getCameraSnapshotProxyUrl,
+  isCameraAiActive,
+} from '@/utils/cameraStatus';
+import {
+  Zone,
+  ZonePoint,
+  LiveTrackingData,
+  ZoneOccupancyState,
+  ZoneEventLog,
+} from '@/types/zone.types';
 import { PersonProfile } from '@/types/person.types';
-import { fetchZonesByCamera, saveBatchZones, fetchLiveTracking } from '@/services/zoneService';
+import {
+  fetchZonesByCamera,
+  saveBatchZones,
+  fetchLiveTracking,
+  fetchAnalyticsEvents,
+} from '@/services/zoneService';
 import { fetchPersons, upsertPerson } from '@/services/personService';
-import { isTrackInZone, getPolygonCenter, ZONE_PRESETS } from '@/utils/geometry';
-import { ENV_CONFIG } from '@/configs/env.config';
+import {
+  bboxToViewBoxRect,
+  clientToNormalizedPoint,
+  isTrackInZone,
+} from '@/utils/geometry';
 import PersonDetailModal from '@/components/person/PersonDetailModal';
+import { DEMO_REFERENCE_CAMERAS } from '@/components/camera/CameraManagementStudio';
 
 type ToolMode = 'SELECT' | 'DRAW_POLYGON' | 'DRAW_RECT' | 'EDIT_VERTEX';
 
 interface ZoneMonitoringStudioProps {
   initialCameraId?: string;
   onBackToDevices?: () => void;
+  onNotify?: (message: string) => void;
+  eyebrowText?: string;
+}
+
+interface DraftCacheEntry {
+  zones: Zone[];
+  selectedZoneIndex: number;
+  dirty: boolean;
+}
+
+const DEFAULT_ACTIVITY_GROUP = 'Tạ & sức mạnh';
+const DEFAULT_ZONE_CAPACITY = 45;
+const DEFAULT_ZONE_THRESHOLD = 80;
+const DEFAULT_DWELL_THRESHOLD_MIN = 45;
+
+const ZONE_COLOR_SWATCHES = [
+  '#0d7480',
+  '#0e8ac8',
+  '#156245',
+  '#d97706',
+  '#b42318',
+] as const;
+
+const SNAP_CLOSE_DIST = 0.042;
+const DRAG_DEADZONE_PX = 3.5;
+const LOCAL_ZONES_STORAGE_PREFIX = 'spacelens_zones_v1_';
+
+function loadLocalZones(camCode: string): Zone[] | null {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return null;
+    const raw = window.localStorage.getItem(`${LOCAL_ZONES_STORAGE_PREFIX}${camCode}`);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return null;
+    return parsed.map((z) => withZoneDefaults(z, camCode));
+  } catch {
+    return null;
+  }
+}
+
+function persistLocalZones(camCode: string, zonesList: Zone[]): void {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return;
+    window.localStorage.setItem(
+      `${LOCAL_ZONES_STORAGE_PREFIX}${camCode}`,
+      JSON.stringify(zonesList),
+    );
+  } catch {
+    // Ignore storage quota / private mode errors
+  }
+}
+
+function clearLocalZones(camCode: string): void {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return;
+    window.localStorage.removeItem(`${LOCAL_ZONES_STORAGE_PREFIX}${camCode}`);
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+const DEFAULT_DEMO_ZONE_POINTS: ZonePoint[] = [
+  [0.106, 0.37],
+  [0.537, 0.208],
+  [0.62, 0.778],
+  [0.07, 0.893],
+];
+
+function sanitizeZoneColor(color?: string): string {
+  if (!color) return '#0d7480';
+  const lower = color.toLowerCase();
+  if (
+    lower.includes('7061c9') ||
+    lower.includes('8271cf') ||
+    lower.includes('8b5cf6') ||
+    lower.includes('c9c3ff')
+  ) {
+    return '#0d7480';
+  }
+  return color;
+}
+
+function hexToRgba(hex: string, alpha: number): string {
+  const clean = sanitizeZoneColor(hex).replace('#', '');
+  if (clean.length === 6) {
+    const r = parseInt(clean.slice(0, 2), 16);
+    const g = parseInt(clean.slice(2, 4), 16);
+    const b = parseInt(clean.slice(4, 6), 16);
+    if (!Number.isNaN(r) && !Number.isNaN(g) && !Number.isNaN(b)) {
+      return `rgba(${r}, ${g}, ${b}, ${alpha})`;
+    }
+  }
+  return `rgba(13, 116, 128, ${alpha})`;
+}
+
+const COMPACT_PILL_HEIGHT = 24;
+
+function truncateZoneLabel(name: string, maxChars = 20): string {
+  const trimmed = (name || 'Vùng quan sát').trim();
+  if (trimmed.length <= maxChars) return trimmed;
+  return `${trimmed.slice(0, maxChars - 1).trimEnd()}…`;
+}
+
+function estimateCompactPillWidth(labelText: string, countText: string): number {
+  const full = `${labelText} · ${countText}`;
+  let width = 0;
+  for (const ch of full) {
+    if ('ilI1.,· :;!|/íìỉĩịÍÌỈĨỊ'.includes(ch)) {
+      width += 4.3;
+    } else if ('WMmwGOQDĐÔƠÂĂABCHKNUVX'.includes(ch)) {
+      width += 7.9;
+    } else if (ch >= '0' && ch <= '9') {
+      width += 7.0;
+    } else if (ch !== ch.toLowerCase() && ch === ch.toUpperCase()) {
+      width += 7.3;
+    } else {
+      width += 6.5;
+    }
+  }
+  return Math.max(86, Math.min(264, Math.ceil(22 + width + 12)));
+}
+
+function computeZonePillAnchor(
+  points: ZonePoint[],
+  viewW: number,
+  viewH: number,
+  pillW: number,
+  pillH = COMPACT_PILL_HEIGHT,
+): { x: number; y: number } {
+  let minY = Infinity;
+  for (const p of points) {
+    const py = p[1] * viewH;
+    if (py < minY) minY = py;
+  }
+
+  let topMinX = Infinity;
+  let topMaxX = -Infinity;
+  for (const p of points) {
+    const px = p[0] * viewW;
+    const py = p[1] * viewH;
+    if (py <= minY + 24) {
+      if (px < topMinX) topMinX = px;
+      if (px > topMaxX) topMaxX = px;
+    }
+  }
+
+  const anchorX =
+    Number.isFinite(topMinX) && Number.isFinite(topMaxX)
+      ? (topMinX + topMaxX) / 2
+      : points[0][0] * viewW;
+
+  const preferredY = minY >= pillH + 20 ? minY - pillH - 12 : minY + 14;
+
+  const x = Math.max(
+    8,
+    Math.min(viewW - pillW - 8, Math.round(anchorX - pillW / 2)),
+  );
+  const y = Math.max(8, Math.min(viewH - 30, Math.round(preferredY)));
+
+  return { x, y };
+}
+
+function withZoneDefaults(raw: Partial<Zone>, camCode: string): Zone {
+  return {
+    id:
+      raw.id ||
+      raw._id ||
+      raw.zone_id ||
+      `zone-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+    _id: raw._id,
+    zone_id: raw.zone_id || raw._id || raw.id,
+    name: raw.name || 'Vùng quan sát mới',
+    camera_id: raw.camera_id || camCode,
+    type: raw.type || 'POLYGON',
+    points: raw.points || [],
+    color: sanitizeZoneColor(raw.color),
+    is_active: raw.is_active !== false,
+    description: raw.description,
+    activity_group: raw.activity_group || DEFAULT_ACTIVITY_GROUP,
+    zone_capacity:
+      typeof raw.zone_capacity === 'number' && raw.zone_capacity >= 1
+        ? raw.zone_capacity
+        : DEFAULT_ZONE_CAPACITY,
+    zone_threshold:
+      typeof raw.zone_threshold === 'number' &&
+      raw.zone_threshold >= 1 &&
+      raw.zone_threshold <= 100
+        ? raw.zone_threshold
+        : DEFAULT_ZONE_THRESHOLD,
+    dwell_threshold_min:
+      typeof raw.dwell_threshold_min === 'number' && raw.dwell_threshold_min >= 1
+        ? raw.dwell_threshold_min
+        : DEFAULT_DWELL_THRESHOLD_MIN,
+  };
 }
 
 export default function ZoneMonitoringStudio({
   initialCameraId,
-  onBackToDevices,
+  onNotify,
 }: ZoneMonitoringStudioProps): React.JSX.Element {
   const dispatch = useAppDispatch();
-  const { items: cameras = [], loading: camerasLoading } = useAppSelector((state) => state.camera);
+  const { items: reduxCameras = [] } = useAppSelector((state) => state.camera);
 
-  // Automatically fetch cameras if not already populated in store
+  const cameras: Camera[] =
+    reduxCameras.length > 0 ? reduxCameras : DEMO_REFERENCE_CAMERAS;
+
   useEffect(() => {
-    if (cameras.length === 0) {
-      dispatch(fetchCameras());
+    if (reduxCameras.length === 0) {
+      dispatch(fetchCameras({ page: 1, limit: 100 }));
     }
-  }, [dispatch, cameras.length]);
+  }, [dispatch, reduxCameras.length]);
 
-  // Selected camera
-  const [selectedCameraId, setSelectedCameraId] = useState<string>(initialCameraId || '');
+  const [selectedCameraId, setSelectedCameraId] = useState<string>(
+    initialCameraId || '',
+  );
+
+  useEffect(() => {
+    if (initialCameraId) {
+      setSelectedCameraId(initialCameraId);
+    }
+  }, [initialCameraId]);
+
   const activeCamera: Camera | undefined = useMemo(() => {
     if (!cameras || cameras.length === 0) return undefined;
     return (
-      cameras.find((c) => c._id === selectedCameraId || c.camera_code === selectedCameraId) ||
-      cameras[0]
+      cameras.find(
+        (c) => c._id === selectedCameraId || c.camera_code === selectedCameraId,
+      ) || cameras[0]
     );
   }, [cameras, selectedCameraId]);
 
-  // Mode and Tools
+  const isRealCamera = Boolean(
+    activeCamera &&
+      !(activeCamera as any).isDemoReference &&
+      !activeCamera._id.startsWith('demo-'),
+  );
+  const activeCamCode = activeCamera?.camera_code || activeCamera?._id || 'CAM-01';
+
+  // Canvas & image aspect state (default 16:9, updated dynamically on image load or camera metadata)
+  const [stageDims, setStageDims] = useState<{ w: number; h: number }>({
+    w: 1600,
+    h: 900,
+  });
+
+  useEffect(() => {
+    const rw = activeCamera?.resolution?.width;
+    const rh = activeCamera?.resolution?.height;
+    if (rw && rh && rw > 0 && rh > 0) {
+      setStageDims({ w: rw, h: rh });
+    } else {
+      setStageDims({ w: 1600, h: 900 });
+    }
+  }, [activeCamera?._id, activeCamera?.resolution?.width, activeCamera?.resolution?.height]);
+
+  const stageAspect = stageDims.w / (stageDims.h || 1);
+  const viewW = 1000;
+  const viewH = Math.max(400, Math.round(viewW / stageAspect));
+
+  // Per-camera draft buffer so switching cameras never discards unsaved edits
+  const draftZonesByCameraRef = useRef<Record<string, DraftCacheEntry>>({});
+
   const [toolMode, setToolMode] = useState<ToolMode>('SELECT');
   const [zones, setZones] = useState<Zone[]>([]);
-  const [selectedZoneIndex, setSelectedZoneIndex] = useState<number | null>(null);
-  // High-precision smooth drag session
+  const [selectedZoneIndex, setSelectedZoneIndex] = useState<number>(0);
+  const [zoneSaveState, setZoneSaveState] = useState<
+    'Bản nháp' | 'Đã lưu' | 'Đang lưu...'
+  >('Bản nháp');
+  const [localToast, setLocalToast] = useState<string | null>(null);
+  const [showGridLines, setShowGridLines] = useState<boolean>(true);
+  const [hoverPoint, setHoverPoint] = useState<ZonePoint | null>(null);
+
+  const notify = useCallback(
+    (msg: string) => {
+      if (onNotify) {
+        onNotify(msg);
+      } else {
+        setLocalToast(msg);
+        setTimeout(() => setLocalToast(null), 3500);
+      }
+    },
+    [onNotify],
+  );
+
+  const commitZones = useCallback(
+    (
+      updater: Zone[] | ((prev: Zone[]) => Zone[]),
+      options?: { dirty?: boolean; nextSelectedIdx?: number },
+    ) => {
+      setZones((prev) => {
+        const nextZones =
+          typeof updater === 'function' ? updater(prev) : updater;
+        const dirty = options?.dirty !== undefined ? options.dirty : true;
+        const nextIdx =
+          options?.nextSelectedIdx !== undefined
+            ? options.nextSelectedIdx
+            : Math.min(selectedZoneIndex, Math.max(0, nextZones.length - 1));
+
+        draftZonesByCameraRef.current[activeCamCode] = {
+          zones: nextZones,
+          selectedZoneIndex: nextIdx,
+          dirty,
+        };
+        if (!isRealCamera) {
+          persistLocalZones(activeCamCode, nextZones);
+        }
+        if (options?.nextSelectedIdx !== undefined) {
+          setSelectedZoneIndex(nextIdx);
+        }
+        return nextZones;
+      });
+      if (options?.dirty !== false) {
+        setZoneSaveState(isRealCamera ? 'Bản nháp' : 'Đã lưu');
+      }
+    },
+    [activeCamCode, selectedZoneIndex, isRealCamera],
+  );
+
+  // Smooth 60fps Dragging & Drawing state
   interface DragSession {
     type: 'VERTEX' | 'ZONE';
     zoneIdx: number;
     vertexIdx?: number;
     startX: number;
     startY: number;
+    startClientX: number;
+    startClientY: number;
+    movedBeyondDeadzone: boolean;
     origPoints: ZonePoint[];
   }
   const dragRef = useRef<DragSession | null>(null);
   const [isDragging, setIsDragging] = useState<boolean>(false);
+  const [activeDragVertex, setActiveDragVertex] = useState<{
+    zoneIdx: number;
+    vertexIdx: number;
+  } | null>(null);
   const [draftPolygonPoints, setDraftPolygonPoints] = useState<ZonePoint[]>([]);
-  const [isDrawingRect, setIsDrawingRect] = useState(false);
+  const [isDrawingRect, setIsDrawingRect] = useState<boolean>(false);
   const [rectStartPoint, setRectStartPoint] = useState<ZonePoint | null>(null);
   const [rectCurrentPoint, setRectCurrentPoint] = useState<ZonePoint | null>(null);
+  const rectStartRef = useRef<ZonePoint | null>(null);
 
-  // Stream & AI Display
-  const [isLiveStream, setIsLiveStream] = useState<boolean>(true);
-  const [isFullscreen, setIsFullscreen] = useState<boolean>(false);
-  const [snapshotTimestamp, setSnapshotTimestamp] = useState<number>(Date.now());
+  // Refs used to pause background timers while actively dragging/drawing at 60fps
+  const isInteractingRef = useRef<boolean>(false);
+  isInteractingRef.current = isDragging || isDrawingRect;
+  const hoverRafRef = useRef<number | null>(null);
+
+  // AI, Tracking & Person Dossier state
   const [aiTrackingData, setAiTrackingData] = useState<LiveTrackingData | null>(null);
   const [isAiToggling, setIsAiToggling] = useState<boolean>(false);
-  const [saveSuccess, setSaveSuccess] = useState<boolean>(false);
+  const [showLiveStage, setShowLiveStage] = useState<boolean>(false);
+  const [useRefImageFallback, setUseRefImageFallback] = useState<boolean>(false);
   const [eventLogs, setEventLogs] = useState<ZoneEventLog[]>([]);
-
-  // Dwell timer tracker: zoneId -> seconds occupied
   const [dwellTimers, setDwellTimers] = useState<Record<string, number>>({});
-
-  // Person Dossiers & Identity ReID Tracking
   const [personProfiles, setPersonProfiles] = useState<PersonProfile[]>([]);
-  const [selectedPersonForModal, setSelectedPersonForModal] = useState<PersonProfile | null>(null);
+  const [selectedPersonForModal, setSelectedPersonForModal] =
+    useState<PersonProfile | null>(null);
   const [isPersonModalOpen, setIsPersonModalOpen] = useState<boolean>(false);
-  const [sidebarTab, setSidebarTab] = useState<'ZONES' | 'PERSONS'>('ZONES');
-
-  // Customer Trajectory breadcrumb tracking & trail display
-  const [trajectories, setTrajectories] = useState<Record<string, { x: number; y: number; time: string }[]>>({});
-  const [showTrajectories, setShowTrajectories] = useState<boolean>(true);
-
-  // Simulation test mode for immediate demonstration & verification
   const [isSimulating, setIsSimulating] = useState<boolean>(false);
-  const [simStep, setSimStep] = useState<number>(0);
+  const [, setSimStep] = useState<number>(0);
 
-  const studioContainerRef = useRef<HTMLDivElement>(null);
-  const videoBoxRef = useRef<HTMLDivElement>(null);
   const svgRef = useRef<SVGSVGElement>(null);
+  const lastPersonSyncRef = useRef<
+    Record<string, { syncedAt: number; zoneName: string }>
+  >({});
+  const inFlightPersonIdsRef = useRef<Set<string>>(new Set());
+  const prevZoneOccupantsRef = useRef<Record<string, Set<string>>>({});
+  const dwellAlertFiredRef = useRef<Record<string, boolean>>({});
+  const seenAnalyticsKeysRef = useRef<Set<string>>(new Set());
+  const prevStreamStatusRef = useRef<string | undefined>(undefined);
 
-  // Load registered persons of the day
+  const appendEventLog = useCallback((entry: ZoneEventLog) => {
+    setEventLogs((prev) => {
+      if (prev.some((item) => item.id === entry.id)) return prev;
+      return [entry, ...prev.slice(0, 29)];
+    });
+  }, []);
+
+  // Load Persons for active camera
   const loadPersons = useCallback(() => {
-    if (!activeCamera) return;
-    const camCode = activeCamera.camera_code || activeCamera._id;
-    fetchPersons(camCode)
+    if (!activeCamera || !isRealCamera) {
+      setPersonProfiles([]);
+      return;
+    }
+    fetchPersons(activeCamCode)
       .then((data) => {
-        setPersonProfiles(data || []);
+        if (Array.isArray(data)) {
+          const deduped = Array.from(
+            new Map(data.map((p) => [p.person_id, p])).values(),
+          );
+          setPersonProfiles(deduped);
+        }
       })
-      .catch((err) => console.debug('Failed to load persons:', err));
-  }, [activeCamera]);
+      .catch(() => {});
+  }, [activeCamera, activeCamCode, isRealCamera]);
 
   useEffect(() => {
     loadPersons();
   }, [loadPersons]);
 
-  // Handler to open Person Dossier Modal
-  const handleOpenPersonDossier = async (personId: string) => {
-    let found = personProfiles.find((p) => p.person_id === personId);
-    if (!found) {
-      const currentTrack = (aiTrackingData?.tracks || []).find((t) => t.id === personId);
-      const newDossier: PersonProfile = {
-        person_id: personId,
-        name: `Người #${personId.replace('PERSON-', '')}`,
-        camera_id: activeCamera?.camera_code || 'CAM-01',
-        avatar_url: currentTrack?.avatar || activeCamera?.snapshot_url || '',
-        dominant_color: currentTrack?.dominant_color || '#38bdf8',
-        confidence: currentTrack?.confidence || 98.4,
-        first_seen_at: new Date().toISOString(),
-        last_seen_at: new Date().toISOString(),
-        current_zone: 'Khu vực Cửa chính',
-        is_present: true,
-        is_locked: false,
-        total_dwell_seconds: 18,
-        timeline: [
-          {
-            timestamp: new Date().toISOString(),
-            event: 'ENTRY',
-            zone_name: 'Khu vực Cửa chính',
-            camera_code: activeCamera?.camera_code || 'CAM-01',
-            description: 'Phát hiện lần đầu trong ngày',
-          },
-        ],
-      };
-      try {
-        found = await upsertPerson(newDossier);
-        setPersonProfiles((prev) => [found!, ...prev.filter((p) => p.person_id !== personId)]);
-      } catch {
-        found = newDossier;
-      }
-    }
-    setSelectedPersonForModal(found);
-    setIsPersonModalOpen(true);
-  };
-
-  // Sync selected camera on initial load
   useEffect(() => {
     if (cameras.length > 0 && !selectedCameraId) {
       const match = initialCameraId
-        ? cameras.find((c) => c._id === initialCameraId || c.camera_code === initialCameraId)
+        ? cameras.find(
+            (c) => c._id === initialCameraId || c.camera_code === initialCameraId,
+          )
         : cameras[0];
       setSelectedCameraId(match?._id || cameras[0]._id);
     }
   }, [cameras, initialCameraId, selectedCameraId]);
 
-  // 1. Fetch zones for selected camera
+  // Load zones when active camera switches, preserving unsaved drafts
   useEffect(() => {
     if (!activeCamera) return;
-    const camCode = activeCamera.camera_code || activeCamera._id;
-    fetchZonesByCamera(camCode)
-      .then((data) => {
-        if (data && data.length > 0) {
-          setZones(data);
-        } else {
-          // If no zones in database, load template presets for instant usability
-          setZones(
-            ZONE_PRESETS.slice(0, 2).map((p, i) => ({
-              id: `zone-default-${i}`,
-              zone_id: `zone-default-${i}`,
-              name: p.name,
-              camera_id: camCode,
-              type: p.type,
-              points: p.points,
-              color: p.color,
-              is_active: true,
-            }))
-          );
-        }
-      })
-      .catch((err) => {
-        console.error('Failed to load zones:', err);
-      });
-  }, [activeCamera]);
 
-  // 2. Real-Time AI Tracking Poller (fetches Bounding Boxes every 600ms)
-  useEffect(() => {
-    if (!activeCamera) return;
-    const camCode = activeCamera.camera_code || activeCamera._id;
+    setUseRefImageFallback(!isRealCamera);
+    setAiTrackingData(null);
+    setDwellTimers({});
+    setEventLogs([]);
+    setDraftPolygonPoints([]);
+    setIsDrawingRect(false);
+    setRectStartPoint(null);
+    setRectCurrentPoint(null);
+    prevZoneOccupantsRef.current = {};
+    dwellAlertFiredRef.current = {};
+    seenAnalyticsKeysRef.current.clear();
+    lastPersonSyncRef.current = {};
+    prevStreamStatusRef.current = undefined;
 
-    const interval = setInterval(async () => {
-      if (isSimulating) return; // In simulation mode, simulation timer manages tracks
-      try {
-        const liveData = await fetchLiveTracking(camCode);
-        setAiTrackingData(liveData);
+    const cached = draftZonesByCameraRef.current[activeCamCode];
+    if (cached && cached.dirty) {
+      setZones(cached.zones);
+      setSelectedZoneIndex(
+        Math.min(cached.selectedZoneIndex, Math.max(0, cached.zones.length - 1)),
+      );
+      setZoneSaveState('Bản nháp');
+      return;
+    }
 
-        // Auto-sync recognized tracks to MongoDB Person Registry
-        if (liveData?.tracks && liveData.tracks.length > 0) {
-          liveData.tracks.forEach((t) => {
-            upsertPerson({
-              person_id: t.id,
-              camera_id: camCode,
-              confidence: t.confidence || 98.5,
-              dominant_color: t.dominant_color || '#38bdf8',
-              avatar_url: t.avatar || '',
-              is_present: true,
-            }).then(loadPersons).catch(() => { });
-          });
-        }
-      } catch (err) {
-        // Silently tolerate temporary polling errors
+    if (!isRealCamera) {
+      const savedLocal = loadLocalZones(activeCamCode);
+      if (savedLocal) {
+        draftZonesByCameraRef.current[activeCamCode] = {
+          zones: savedLocal,
+          selectedZoneIndex: 0,
+          dirty: false,
+        };
+        setZones(savedLocal);
+        setSelectedZoneIndex(0);
+        setZoneSaveState('Đã lưu');
+        return;
       }
-    }, 600);
 
-    return () => clearInterval(interval);
-  }, [activeCamera, isSimulating, loadPersons]);
+      const demoZone = withZoneDefaults(
+        {
+          id: 'zone-demo-01',
+          zone_id: 'zone-demo-01',
+          name: 'Khu tạ tự do A',
+          camera_id: activeCamCode,
+          type: 'POLYGON',
+          points: DEFAULT_DEMO_ZONE_POINTS,
+          color: '#0d7480',
+          is_active: true,
+        },
+        activeCamCode,
+      );
+      setZones([demoZone]);
+      setSelectedZoneIndex(0);
+      setZoneSaveState('Đã lưu');
+      return;
+    }
 
-  // Record trajectory points for moving persons
-  useEffect(() => {
-    if (!aiTrackingData?.tracks || aiTrackingData.tracks.length === 0) return;
-    const fw = aiTrackingData.frame_width || 640;
-    const fh = aiTrackingData.frame_height || 352;
-    const nowStr = new Date().toLocaleTimeString('vi-VN', { hour12: false });
-
-    setTrajectories((prev) => {
-      const next = { ...prev };
-      aiTrackingData.tracks.forEach((t) => {
-        const [x1, , x2, y2] = t.bbox;
-        const footX = (((x1 + x2) / 2) / fw) * 1000;
-        const footY = (y2 / fh) * 1000;
-        const currentPath = next[t.id] || [];
-        const last = currentPath[currentPath.length - 1];
-        if (!last || Math.hypot(last.x - footX, last.y - footY) > 8) {
-          next[t.id] = [...currentPath.slice(-30), { x: footX, y: footY, time: nowStr }];
+    let cancelled = false;
+    fetchZonesByCamera(activeCamCode)
+      .then((data) => {
+        if (cancelled) return;
+        const normalized = Array.isArray(data)
+          ? data.map((z) => withZoneDefaults(z, activeCamCode))
+          : [];
+        draftZonesByCameraRef.current[activeCamCode] = {
+          zones: normalized,
+          selectedZoneIndex: 0,
+          dirty: false,
+        };
+        setZones(normalized);
+        setSelectedZoneIndex(0);
+        setZoneSaveState('Đã lưu');
+      })
+      .catch(() => {
+        if (cancelled) return;
+        if (cached) {
+          setZones(cached.zones);
+        } else {
+          const fallbackLocal = loadLocalZones(activeCamCode);
+          if (fallbackLocal) {
+            setZones(fallbackLocal);
+          }
         }
       });
-      return next;
-    });
-  }, [aiTrackingData]);
 
-  // 3. Simulation Test Mode Effect (Moves PERSON-001 through zones and tests ReID persistence)
+    return () => {
+      cancelled = true;
+    };
+  }, [activeCamera, activeCamCode, isRealCamera]);
+
+  // Keep refs of latest zones for polling sync & keyboard shortcuts
+  const zonesRef = useRef<Zone[]>(zones);
+  zonesRef.current = zones;
+
+  // Real-Time AI Tracking + Person Auto-Sync + Redis Analytics Events Poller
+  useEffect(() => {
+    if (!activeCamera || !isRealCamera) return;
+
+    let cancelled = false;
+
+    const poll = async () => {
+      if (isSimulating || cancelled || isInteractingRef.current) return;
+      try {
+        const [liveRes, evtRes] = await Promise.allSettled([
+          fetchLiveTracking(activeCamCode),
+          fetchAnalyticsEvents(activeCamCode, 20),
+        ]);
+        if (cancelled || isInteractingRef.current) return;
+
+        if (liveRes.status === 'fulfilled' && liveRes.value) {
+          const liveData = liveRes.value;
+          setAiTrackingData(liveData);
+
+          if (
+            liveData.status === 'disconnected' &&
+            prevStreamStatusRef.current !== 'disconnected'
+          ) {
+            notify(`Luồng camera ${activeCamCode} bị mất kết nối trong khi tracking.`);
+          }
+          prevStreamStatusRef.current = liveData.status;
+
+          if (Array.isArray(liveData.tracks) && liveData.tracks.length > 0) {
+            const fw = liveData.frame_width || stageDims.w;
+            const fh = liveData.frame_height || stageDims.h;
+            const nowMs = Date.now();
+            const currentZones = zonesRef.current;
+
+            for (const track of liveData.tracks) {
+              const pid = track.person_id || track.id;
+              if (!pid) continue;
+
+              const hitZone = currentZones.find(
+                (z) =>
+                  z.is_active !== false &&
+                  isTrackInZone(track.bbox, fw, fh, z.points),
+              );
+              const currentZoneName = hitZone?.name || 'Ngoài vùng';
+
+              const prevSync = lastPersonSyncRef.current[pid];
+              const zoneChanged = prevSync && prevSync.zoneName !== currentZoneName;
+              const elapsedSinceSync = prevSync ? nowMs - prevSync.syncedAt : Infinity;
+
+              if (
+                (!prevSync || zoneChanged || elapsedSinceSync >= 5000) &&
+                !inFlightPersonIdsRef.current.has(pid)
+              ) {
+                inFlightPersonIdsRef.current.add(pid);
+                lastPersonSyncRef.current[pid] = {
+                  syncedAt: nowMs,
+                  zoneName: currentZoneName,
+                };
+
+                upsertPerson({
+                  person_id: pid,
+                  camera_id: activeCamCode,
+                  confidence: track.confidence ?? 95,
+                  dominant_color: track.dominant_color,
+                  avatar_url: track.avatar || undefined,
+                  body_attributes: track.body_attributes,
+                  current_zone: currentZoneName,
+                  is_present: true,
+                })
+                  .then((saved) => {
+                    if (!saved || cancelled) return;
+                    setPersonProfiles((prev) => {
+                      const idx = prev.findIndex((p) => p.person_id === saved.person_id);
+                      if (idx !== -1) {
+                        const copy = [...prev];
+                        copy[idx] = saved;
+                        return copy;
+                      }
+                      return [saved, ...prev];
+                    });
+                  })
+                  .catch(() => {})
+                  .finally(() => {
+                    inFlightPersonIdsRef.current.delete(pid);
+                  });
+              }
+            }
+          }
+        }
+
+        if (evtRes.status === 'fulfilled' && Array.isArray(evtRes.value)) {
+          for (const evt of evtRes.value) {
+            const dedupKey = `redis:${evt.event_type}:${evt.track_id}:${evt.timestamp}`;
+            if (seenAnalyticsKeysRef.current.has(dedupKey)) continue;
+            seenAnalyticsKeysRef.current.add(dedupKey);
+
+            const matchedZone = zonesRef.current.find(
+              (z) =>
+                z.zone_id === evt.zone_id ||
+                z._id === evt.zone_id ||
+                z.id === evt.zone_id ||
+                z.name === evt.zone_id,
+            );
+            const zoneLabel = matchedZone?.name || evt.zone_id || 'Vùng quan sát';
+            const mappedType: ZoneEventLog['event_type'] =
+              evt.event_type === 'zone_entry'
+                ? 'ENTRY'
+                : evt.event_type === 'zone_exit'
+                ? 'EXIT'
+                : evt.event_type === 'zone_transition'
+                ? 'TRANSITION'
+                : 'DWELL_ALERT';
+
+            const message =
+              evt.event_type === 'zone_entry'
+                ? `${evt.track_id} đi vào ${zoneLabel}`
+                : evt.event_type === 'zone_exit'
+                ? `${evt.track_id} rời khỏi ${zoneLabel}`
+                : evt.event_type === 'zone_transition'
+                ? `${evt.track_id} di chuyển sang ${evt.to_zone_id || zoneLabel}`
+                : evt.event_type === 'dwell_ping'
+                ? `Cảnh báo lưu lại: ${evt.track_id} dừng ${Math.round(evt.dwell_time || 0)}s tại ${zoneLabel}`
+                : `${evt.track_id} kết thúc dừng (${Math.round(evt.dwell_time || 0)}s) tại ${zoneLabel}`;
+
+            appendEventLog({
+              id: dedupKey,
+              timestamp: new Date(
+                (evt.timestamp || Date.now() / 1000) * 1000,
+              ).toLocaleTimeString('vi-VN'),
+              zone_id: evt.zone_id || zoneLabel,
+              zone_name: zoneLabel,
+              camera_code: activeCamCode,
+              event_type: mappedType,
+              message,
+              person_id: evt.track_id,
+            });
+          }
+        }
+      } catch {
+        // AI service temporarily unavailable; retry on next poll
+      }
+    };
+
+    poll();
+    const interval = setInterval(poll, 1000);
+    return () => {
+      cancelled = true;
+      clearInterval(interval);
+    };
+  }, [
+    activeCamera,
+    activeCamCode,
+    isRealCamera,
+    isSimulating,
+    notify,
+    appendEventLog,
+    stageDims.w,
+    stageDims.h,
+  ]);
+
+  // Simulation Test Mode (isolated in memory — never mutates production MongoDB persons/zones)
   useEffect(() => {
     if (!isSimulating) return;
 
     const simTimer = setInterval(() => {
+      if (isInteractingRef.current) return;
       setSimStep((prev) => {
-        const next = (prev + 1) % 6;
-        let trackBbox: [number, number, number, number] = [120, 160, 220, 310];
-        let zoneName = 'Khu vuc Cua chinh';
-        let isPresent = true;
-
-        if (next === 0) {
-          trackBbox = [130, 170, 230, 320];
-          zoneName = 'Khu vuc Cua chinh';
-        } else if (next === 1) {
-          trackBbox = [280, 200, 380, 360];
-          zoneName = 'Khu vực Cầu thang';
-        } else if (next === 2) {
-          trackBbox = [420, 240, 520, 410];
-          zoneName = 'Khu vực Để xe';
-        } else if (next === 3) {
-          trackBbox = [460, 260, 560, 430];
-          zoneName = 'Khu vực Để xe';
-        } else if (next === 4) {
-          // Out of frame
-          isPresent = false;
-        } else if (next === 5) {
-          // Re-entry with SAME ID
-          trackBbox = [140, 170, 240, 320];
-          zoneName = 'Khu vuc Cua chinh';
-        }
-
-        const simulatedTracks = isPresent
-          ? [
-            {
-              id: 'PERSON-001',
-              person_id: 'PERSON-001',
-              bbox: trackBbox,
-              confidence: 98.7,
-              dominant_color: '#38bdf8',
-              avatar: activeCamera?.snapshot_url || '',
-            },
-          ]
-          : [];
+        const next = (prev + 1) % 4;
+        const bboxes: [number, number, number, number][] = [
+          [420, 260, 580, 620],
+          [560, 280, 720, 640],
+          [690, 300, 850, 650],
+          [1150, 270, 1310, 630],
+        ];
+        const simulatedTracks = [
+          {
+            id: 'SIM-PERSON-001',
+            person_id: 'SIM-PERSON-001',
+            bbox: bboxes[next],
+            confidence: 96.2,
+            dominant_color: '#0d7480',
+            avatar: activeCamera?.snapshot_url || '/camera-reference.png',
+          },
+        ];
 
         setAiTrackingData({
-          camera_id: activeCamera?.camera_code || 'CAM-01',
+          camera_id: activeCamCode,
           timestamp: Date.now() / 1000,
-          frame_width: 640,
-          frame_height: 352,
+          frame_width: 1600,
+          frame_height: 900,
+          coordinate_space: 'original',
           tracks: simulatedTracks,
           count: simulatedTracks.length,
           status: 'simulating',
         });
 
-        // Sync to backend dossier
-        if (isPresent) {
-          upsertPerson({
-            person_id: 'PERSON-001',
-            name: 'Hồ Dương Quốc Huy (VIP)',
-            camera_id: activeCamera?.camera_code || 'CAM-01',
-            current_zone: zoneName,
-            is_present: true,
-            is_locked: true,
-            confidence: 98.7,
-            dominant_color: '#38bdf8',
-            avatar_url: activeCamera?.snapshot_url || '',
-          }).then(loadPersons).catch(() => { });
-        }
-
         return next;
       });
-    }, 2500);
+    }, 1800);
 
     return () => clearInterval(simTimer);
-  }, [isSimulating, activeCamera, loadPersons]);
+  }, [isSimulating, activeCamera, activeCamCode]);
 
-  // 3. Calculate Real-Time Zone Occupancy (Point-in-Polygon check)
+  // Real-Time Zone Occupancy calculation in matching original frame coordinate space
   const zoneOccupancyStates: ZoneOccupancyState[] = useMemo(() => {
-    if (!aiTrackingData) {
+    if (!aiTrackingData || !aiTrackingData.tracks) {
       return zones.map((z) => ({
         zone: z,
         status: 'VACANT',
         occupied_count: 0,
         occupant_ids: [],
-        dwell_time_sec: dwellTimers[z.id || z.name] || 0,
+        dwell_time_sec: dwellTimers[z.id || z.zone_id || z.name] || 0,
       }));
     }
 
     const { tracks, frame_width, frame_height } = aiTrackingData;
+    const fw = frame_width || stageDims.w;
+    const fh = frame_height || stageDims.h;
 
     return zones.map((zone) => {
       const occupants: string[] = [];
-      if (zone.is_active !== false && tracks && tracks.length > 0) {
+      if (zone.is_active !== false && tracks.length > 0) {
         for (const track of tracks) {
-          if (isTrackInZone(track.bbox, frame_width, frame_height, zone.points)) {
-            occupants.push(track.id);
+          if (isTrackInZone(track.bbox, fw, fh, zone.points)) {
+            occupants.push(track.person_id || track.id);
           }
         }
       }
-
       const isOccupied = occupants.length > 0;
-      const zoneKey = zone.id || zone.name;
-
+      const zoneKey = zone.id || zone.zone_id || zone.name;
       return {
         zone,
         status: isOccupied ? 'OCCUPIED' : 'VACANT',
@@ -381,293 +791,561 @@ export default function ZoneMonitoringStudio({
         dwell_time_sec: dwellTimers[zoneKey] || 0,
       };
     });
-  }, [zones, aiTrackingData, dwellTimers]);
+  }, [zones, aiTrackingData, dwellTimers, stageDims.w, stageDims.h]);
 
-  // 4. Update dwell timers & event logs
+  // Update dwell timers cleanly (paused during active pointer drag so 60fps gestures never stutter)
+  const zoneOccupancyRef = useRef<ZoneOccupancyState[]>(zoneOccupancyStates);
+  zoneOccupancyRef.current = zoneOccupancyStates;
+
   useEffect(() => {
     const timer = setInterval(() => {
+      if (isInteractingRef.current) return;
+      const anyOccupied = zoneOccupancyRef.current.some(
+        (os) => os.status === 'OCCUPIED',
+      );
       setDwellTimers((prev) => {
+        if (!anyOccupied && Object.values(prev).every((v) => v === 0)) {
+          return prev;
+        }
         const next = { ...prev };
-        zoneOccupancyStates.forEach((os) => {
-          const key = os.zone.id || os.zone.name;
+        for (const os of zoneOccupancyRef.current) {
+          const key = os.zone.id || os.zone.zone_id || os.zone.name;
           if (os.status === 'OCCUPIED') {
             next[key] = (next[key] || 0) + 1;
           } else {
             next[key] = 0;
+            dwellAlertFiredRef.current[key] = false;
           }
-        });
+        }
         return next;
       });
     }, 1000);
-
     return () => clearInterval(timer);
-  }, [zoneOccupancyStates]);
-
-  // 5. Track state changes for Event Log stream
-  const prevOccupancyMap = useRef<Record<string, boolean>>({});
-  useEffect(() => {
-    zoneOccupancyStates.forEach((os) => {
-      const key = os.zone.id || os.zone.name;
-      const wasOccupied = prevOccupancyMap.current[key];
-      const isOccupied = os.status === 'OCCUPIED';
-
-      if (wasOccupied === false && isOccupied) {
-        // ENTRY Event
-        const newLog: ZoneEventLog = {
-          id: `${Date.now()}-${Math.random()}`,
-          timestamp: new Date().toLocaleTimeString('vi-VN'),
-          zone_id: key,
-          zone_name: os.zone.name,
-          camera_code: activeCamera?.camera_code || 'CAM',
-          event_type: 'ENTRY',
-          message: `Phát hiện ${os.occupied_count} người trong ${os.zone.name}`,
-          person_id: os.occupant_ids.join(', '),
-        };
-        setEventLogs((logs) => [newLog, ...logs.slice(0, 19)]);
-      } else if (wasOccupied === true && !isOccupied) {
-        // EXIT Event
-        const newLog: ZoneEventLog = {
-          id: `${Date.now()}-${Math.random()}`,
-          timestamp: new Date().toLocaleTimeString('vi-VN'),
-          zone_id: key,
-          zone_name: os.zone.name,
-          camera_code: activeCamera?.camera_code || 'CAM',
-          event_type: 'EXIT',
-          message: `${os.zone.name} hiện đang trống`,
-          person_id: 'All left',
-        };
-        setEventLogs((logs) => [newLog, ...logs.slice(0, 19)]);
-      }
-
-      prevOccupancyMap.current[key] = isOccupied;
-    });
-  }, [zoneOccupancyStates, activeCamera]);
-
-  // Overall KPI metrics
-  const totalZones = zones.length;
-  const occupiedZonesCount = zoneOccupancyStates.filter((s) => s.status === 'OCCUPIED').length;
-  const vacantZonesCount = totalZones - occupiedZonesCount;
-  const totalPersonsDetected = aiTrackingData?.count || 0;
-  const isAiActive = Boolean(activeCamera?.ai_process_info?.process_id);
-
-  // --- Handlers: Zone Creation & Editing ---
-
-  const handleApplyPreset = (preset: (typeof ZONE_PRESETS)[0]) => {
-    if (!activeCamera) return;
-    const newZone: Zone = {
-      id: `zone-${Date.now()}`,
-      name: `${preset.name} (${zones.length + 1})`,
-      camera_id: activeCamera.camera_code || activeCamera._id,
-      type: preset.type,
-      points: JSON.parse(JSON.stringify(preset.points)),
-      color: preset.color,
-      is_active: true,
-    };
-    setZones((prev) => [...prev, newZone]);
-    setSelectedZoneIndex(zones.length);
-  };
-
-  const handleSaveZones = async () => {
-    if (!activeCamera) return;
-    try {
-      const camCode = activeCamera.camera_code || activeCamera._id;
-      await saveBatchZones(camCode, zones);
-      setSaveSuccess(true);
-      setTimeout(() => setSaveSuccess(false), 2500);
-    } catch (err) {
-      console.error('Failed to save zones:', err);
-      alert('Không thể lưu cấu hình vùng vào máy chủ.');
-    }
-  };
-
-  const handleDeleteZone = (index: number) => {
-    setZones((prev) => prev.filter((_, i) => i !== index));
-    if (selectedZoneIndex === index) setSelectedZoneIndex(null);
-  };
-
-  const handleToggleZoneActive = (index: number) => {
-    setZones((prev) =>
-      prev.map((z, i) => (i === index ? { ...z, is_active: !z.is_active } : z))
-    );
-  };
-
-  const handleUpdateZoneName = (index: number, newName: string) => {
-    setZones((prev) =>
-      prev.map((z, i) => (i === index ? { ...z, name: newName } : z))
-    );
-  };
-
-  const handleUpdateZoneColor = (index: number, newColor: string) => {
-    setZones((prev) =>
-      prev.map((z, i) => (i === index ? { ...z, color: newColor } : z))
-    );
-  };
-
-  // Insert vertex between edgeIdx and edgeIdx + 1 (Rectangle -> Pentagon -> Hexagon)
-  const handleInsertVertex = (zoneIdx: number, edgeIdx: number, point: ZonePoint) => {
-    setZones((prev) =>
-      prev.map((z, i) => {
-        if (i !== zoneIdx) return z;
-        const next = [...z.points];
-        next.splice(edgeIdx + 1, 0, point);
-        return {
-          ...z,
-          type: 'POLYGON',
-          points: next,
-        };
-      })
-    );
-  };
-
-  // Add 1 vertex automatically on the longest edge of selected zone
-  const handleAddVertexToSelectedZone = (zoneIdx: number) => {
-    const target = zones[zoneIdx];
-    if (!target || target.points.length < 3) return;
-
-    let longestEdgeIdx = 0;
-    let maxLen = 0;
-    for (let i = 0; i < target.points.length; i++) {
-      const p1 = target.points[i];
-      const p2 = target.points[(i + 1) % target.points.length];
-      const dist = Math.hypot(p2[0] - p1[0], p2[1] - p1[1]);
-      if (dist > maxLen) {
-        maxLen = dist;
-        longestEdgeIdx = i;
-      }
-    }
-
-    const p1 = target.points[longestEdgeIdx];
-    const p2 = target.points[(longestEdgeIdx + 1) % target.points.length];
-    const midPoint: ZonePoint = [
-      Math.round(((p1[0] + p2[0]) / 2) * 1000) / 1000,
-      Math.round(((p1[1] + p2[1]) / 2) * 1000) / 1000,
-    ];
-    handleInsertVertex(zoneIdx, longestEdgeIdx, midPoint);
-  };
-
-  // Delete last vertex from selected zone (must keep >= 3 points)
-  const handleDeleteVertexFromSelectedZone = (zoneIdx: number) => {
-    setZones((prev) =>
-      prev.map((z, i) => {
-        if (i !== zoneIdx || z.points.length <= 3) return z;
-        const next = z.points.slice(0, -1);
-        return { ...z, points: next };
-      })
-    );
-  };
-
-  // High-precision coordinate converter relative to SVG canvas
-  const getNormalizedCoords = useCallback((clientX: number, clientY: number): [number, number] => {
-    if (!svgRef.current) return [0, 0];
-    const rect = svgRef.current.getBoundingClientRect();
-    if (rect.width === 0 || rect.height === 0) return [0, 0];
-    const x = Math.max(0.002, Math.min(0.998, (clientX - rect.left) / rect.width));
-    const y = Math.max(0.002, Math.min(0.998, (clientY - rect.top) / rect.height));
-    return [x, y];
   }, []);
 
-  // Convert mouse event coordinates to normalized ZonePoint [0..1]
-  const getNormalizedPoint = (e: React.MouseEvent<SVGSVGElement>): ZonePoint => {
-    const [x, y] = getNormalizedCoords(e.clientX, e.clientY);
-    return [Math.round(x * 1000) / 1000, Math.round(y * 1000) / 1000];
+  // Derive real ENTRY / EXIT / DWELL_ALERT logs from occupancy & dwell threshold
+  useEffect(() => {
+    for (const os of zoneOccupancyStates) {
+      const key = os.zone.id || os.zone.zone_id || os.zone.name;
+      const prevSet = prevZoneOccupantsRef.current[key];
+      const currSet = new Set(os.occupant_ids);
+      const nowStr = new Date().toLocaleTimeString('vi-VN');
+
+      if (prevSet !== undefined) {
+        const entered = os.occupant_ids.filter((id) => !prevSet.has(id));
+        const exited = Array.from(prevSet).filter((id) => !currSet.has(id));
+
+        if (entered.length > 0) {
+          appendEventLog({
+            id: `entry-${key}-${entered.join(',')}-${Date.now()}`,
+            timestamp: nowStr,
+            zone_id: key,
+            zone_name: os.zone.name,
+            camera_code: activeCamCode,
+            event_type: 'ENTRY',
+            message: `${entered.join(', ')} vào ${os.zone.name} (${os.occupied_count} người)`,
+            person_id: entered.join(', '),
+          });
+        }
+
+        if (exited.length > 0) {
+          appendEventLog({
+            id: `exit-${key}-${exited.join(',')}-${Date.now()}`,
+            timestamp: nowStr,
+            zone_id: key,
+            zone_name: os.zone.name,
+            camera_code: activeCamCode,
+            event_type: 'EXIT',
+            message:
+              os.occupied_count === 0
+                ? `${os.zone.name} hiện đang trống (${exited.join(', ')} đã rời đi)`
+                : `${exited.join(', ')} rời ${os.zone.name} (còn ${os.occupied_count} người)`,
+            person_id: exited.join(', '),
+          });
+        }
+      }
+
+      prevZoneOccupantsRef.current[key] = currSet;
+
+      const dwellLimitSec =
+        (os.zone.dwell_threshold_min ?? DEFAULT_DWELL_THRESHOLD_MIN) * 60;
+      if (
+        os.status === 'OCCUPIED' &&
+        os.dwell_time_sec >= dwellLimitSec &&
+        !dwellAlertFiredRef.current[key]
+      ) {
+        dwellAlertFiredRef.current[key] = true;
+        appendEventLog({
+          id: `dwell-${key}-${Date.now()}`,
+          timestamp: nowStr,
+          zone_id: key,
+          zone_name: os.zone.name,
+          camera_code: activeCamCode,
+          event_type: 'DWELL_ALERT',
+          message: `${os.zone.name} vượt ngưỡng lưu lại (${os.dwell_time_sec}s / ${os.zone.dwell_threshold_min ?? DEFAULT_DWELL_THRESHOLD_MIN} phút)`,
+          person_id: os.occupant_ids.join(', '),
+        });
+      }
+    }
+  }, [zoneOccupancyStates, activeCamCode, appendEventLog]);
+
+  const currentZone = zones[selectedZoneIndex] || zones[0];
+  const currentCapacity = currentZone?.zone_capacity ?? DEFAULT_ZONE_CAPACITY;
+  const currentThreshold = currentZone?.zone_threshold ?? DEFAULT_ZONE_THRESHOLD;
+  const currentDwellMin =
+    currentZone?.dwell_threshold_min ?? DEFAULT_DWELL_THRESHOLD_MIN;
+  const currentActivityGroup =
+    currentZone?.activity_group ?? DEFAULT_ACTIVITY_GROUP;
+  const currentZoneColor = sanitizeZoneColor(currentZone?.color);
+
+  const computedThresholdCount = useMemo(() => {
+    const n = Math.ceil((Number(currentCapacity) * Number(currentThreshold)) / 100);
+    return Number.isFinite(n) && n > 0 ? n : '—';
+  }, [currentCapacity, currentThreshold]);
+
+  // Update individual zone attribute cleanly without sharing state across zones
+  const updateSelectedZone = useCallback(
+    (patch: Partial<Zone>) => {
+      if (selectedZoneIndex < 0 || selectedZoneIndex >= zones.length) return;
+      commitZones((prev) =>
+        prev.map((z, idx) => (idx === selectedZoneIndex ? { ...z, ...patch } : z)),
+      );
+    },
+    [selectedZoneIndex, zones.length, commitZones],
+  );
+
+  // Save Zones atomically to Backend (or persist locally in preview mode)
+  const handleSaveZoneConfig = async () => {
+    let zonesToSave = zones;
+
+    // Auto-close any pending polygon draft with >= 3 vertices so user's drawn shape is never lost
+    if (toolMode === 'DRAW_POLYGON' && draftPolygonPoints.length >= 3) {
+      const swatch =
+        ZONE_COLOR_SWATCHES[zones.length % ZONE_COLOR_SWATCHES.length];
+      const pendingZone = withZoneDefaults(
+        {
+          name: `Vùng quan sát ${zones.length + 1}`,
+          camera_id: activeCamCode,
+          type: 'POLYGON',
+          points: draftPolygonPoints,
+          color: swatch,
+          is_active: true,
+        },
+        activeCamCode,
+      );
+      zonesToSave = [...zones, pendingZone];
+      setZones(zonesToSave);
+      setSelectedZoneIndex(zonesToSave.length - 1);
+      setDraftPolygonPoints([]);
+      setToolMode('SELECT');
+    }
+
+    for (let i = 0; i < zonesToSave.length; i++) {
+      const z = zonesToSave[i];
+      const cap = Number(z.zone_capacity ?? DEFAULT_ZONE_CAPACITY);
+      const thr = Number(z.zone_threshold ?? DEFAULT_ZONE_THRESHOLD);
+      const dwell = Number(z.dwell_threshold_min ?? DEFAULT_DWELL_THRESHOLD_MIN);
+
+      if (!z.name?.trim()) {
+        setSelectedZoneIndex(i);
+        notify(`Vùng #${i + 1}: Tên vùng không được để trống.`);
+        return;
+      }
+      if (!Array.isArray(z.points) || z.points.length < 3) {
+        setSelectedZoneIndex(i);
+        notify(`Vùng "${z.name}": Phải có ít nhất 3 đỉnh tọa độ.`);
+        return;
+      }
+      if (!Number.isFinite(cap) || cap < 1 || thr < 1 || thr > 100 || dwell < 1) {
+        setSelectedZoneIndex(i);
+        notify(
+          `Vùng "${z.name}": Sức chứa >= 1, ngưỡng cảnh báo 1–100%, ngưỡng lưu lại >= 1 phút.`,
+        );
+        return;
+      }
+    }
+
+    if (!activeCamera || !isRealCamera) {
+      persistLocalZones(activeCamCode, zonesToSave);
+      draftZonesByCameraRef.current[activeCamCode] = {
+        zones: zonesToSave,
+        selectedZoneIndex: Math.min(
+          selectedZoneIndex,
+          Math.max(0, zonesToSave.length - 1),
+        ),
+        dirty: false,
+      };
+      setZoneSaveState('Đã lưu');
+      notify(
+        `Đã lưu ${zonesToSave.length} vùng quan sát cục bộ cho ${activeCamCode} (giữ nguyên khi tải lại trang).`,
+      );
+      return;
+    }
+
+    setZoneSaveState('Đang lưu...');
+    try {
+      const saved = await saveBatchZones(activeCamCode, zonesToSave);
+      const normalized = Array.isArray(saved)
+        ? saved.map((z) => withZoneDefaults(z, activeCamCode))
+        : [];
+      persistLocalZones(activeCamCode, normalized);
+      draftZonesByCameraRef.current[activeCamCode] = {
+        zones: normalized,
+        selectedZoneIndex: Math.min(
+          selectedZoneIndex,
+          Math.max(0, normalized.length - 1),
+        ),
+        dirty: false,
+      };
+      setZones(normalized);
+      setSelectedZoneIndex((idx) =>
+        Math.min(idx, Math.max(0, normalized.length - 1)),
+      );
+      setZoneSaveState('Đã lưu');
+      notify(`Đã lưu ${normalized.length} vùng quan sát cho ${activeCamCode}.`);
+    } catch (err: any) {
+      persistLocalZones(activeCamCode, zonesToSave);
+      setZoneSaveState('Bản nháp');
+      const msg =
+        err?.response?.data?.message ||
+        err?.message ||
+        'Không thể lưu cấu hình vùng lên máy chủ Backend (đã lưu bản dự phòng trên trình duyệt).';
+      notify(msg);
+    }
+  };
+
+  const handleResetZone = async () => {
+    setDraftPolygonPoints([]);
+    setIsDrawingRect(false);
+    setRectStartPoint(null);
+    setRectCurrentPoint(null);
+    setToolMode('SELECT');
+
+    if (!isRealCamera) {
+      clearLocalZones(activeCamCode);
+      const resetDemo = withZoneDefaults(
+        {
+          id: 'zone-demo-01',
+          zone_id: 'zone-demo-01',
+          name: 'Khu tạ tự do A',
+          camera_id: activeCamCode,
+          type: 'POLYGON',
+          points: DEFAULT_DEMO_ZONE_POINTS,
+          color: '#0d7480',
+          is_active: true,
+        },
+        activeCamCode,
+      );
+      commitZones([resetDemo], { dirty: false, nextSelectedIdx: 0 });
+      setZoneSaveState('Đã lưu');
+      notify('Đã đặt lại vùng minh họa mặc định.');
+      return;
+    }
+
+    try {
+      const data = await fetchZonesByCamera(activeCamCode);
+      const normalized = Array.isArray(data)
+        ? data.map((z) => withZoneDefaults(z, activeCamCode))
+        : [];
+      draftZonesByCameraRef.current[activeCamCode] = {
+        zones: normalized,
+        selectedZoneIndex: 0,
+        dirty: false,
+      };
+      setZones(normalized);
+      setSelectedZoneIndex(0);
+      setZoneSaveState('Đã lưu');
+      notify('Đã khôi phục cấu hình vùng đã lưu từ máy chủ.');
+    } catch {
+      notify('Không thể tải lại cấu hình từ máy chủ.');
+    }
+  };
+
+  const handleRemoveSpecificVertex = useCallback(
+    (zoneIdx: number, vertexIdx: number) => {
+      const target = zonesRef.current[zoneIdx];
+      if (!target || target.points.length <= 3) {
+        notify('Vùng quan sát phải giữ tối thiểu 3 đỉnh.');
+        return;
+      }
+      commitZones((prev) =>
+        prev.map((z, i) => {
+          if (i !== zoneIdx) return z;
+          const next = z.points.filter((_, idx) => idx !== vertexIdx);
+          return { ...z, type: 'POLYGON', points: next };
+        }),
+      );
+      notify(`Đã xóa góc #${vertexIdx + 1}.`);
+    },
+    [commitZones, notify],
+  );
+
+  const handleDeleteZone = (idxToDelete: number) => {
+    if (idxToDelete < 0 || idxToDelete >= zones.length) return;
+    const nextZones = zones.filter((_, i) => i !== idxToDelete);
+    const nextIdx = Math.max(0, Math.min(idxToDelete, nextZones.length - 1));
+    commitZones(nextZones, { dirty: true, nextSelectedIdx: nextIdx });
+    notify('Đã xóa vùng khỏi bản nháp. Nhấn "Lưu cấu hình vùng" để đồng bộ.');
+  };
+
+  // Sub-pixel SVG hardware matrix coordinate conversion with tested container fallback
+  const getNormalizedCoords = useCallback(
+    (clientX: number, clientY: number): ZonePoint => {
+      const svg = svgRef.current;
+      if (!svg) return [0.5, 0.5];
+      const ctm =
+        typeof svg.getScreenCTM === 'function' ? svg.getScreenCTM() : null;
+      if (ctm) {
+        const pt = svg.createSVGPoint();
+        pt.x = clientX;
+        pt.y = clientY;
+        const loc = pt.matrixTransform(ctm.inverse());
+        const nx = Math.max(0.005, Math.min(0.995, loc.x / viewW));
+        const ny = Math.max(0.005, Math.min(0.995, loc.y / viewH));
+        return [
+          Math.round(nx * 10000) / 10000,
+          Math.round(ny * 10000) / 10000,
+        ];
+      }
+      const rect = svg.getBoundingClientRect();
+      return clientToNormalizedPoint(clientX, clientY, rect, stageAspect);
+    },
+    [stageAspect, viewW, viewH],
+  );
+
+  // Finish active polygon draft cleanly
+  const finalizeDraftPolygon = useCallback(
+    (pointsToCommit: ZonePoint[]) => {
+      if (pointsToCommit.length < 3) {
+        notify('Cần ít nhất 3 điểm để khép thành vùng đa giác.');
+        return;
+      }
+      const curZones = zonesRef.current;
+      const swatch =
+        ZONE_COLOR_SWATCHES[curZones.length % ZONE_COLOR_SWATCHES.length];
+      const newZone = withZoneDefaults(
+        {
+          name: `Vùng quan sát ${curZones.length + 1}`,
+          camera_id: activeCamCode,
+          type: 'POLYGON',
+          points: pointsToCommit,
+          color: swatch,
+          is_active: true,
+        },
+        activeCamCode,
+      );
+      commitZones([...curZones, newZone], {
+        dirty: true,
+        nextSelectedIdx: curZones.length,
+      });
+      setDraftPolygonPoints([]);
+      setToolMode('SELECT');
+      notify(`Đã tạo "${newZone.name}" (${pointsToCommit.length} góc).`);
+    },
+    [activeCamCode, commitZones, notify],
+  );
+
+  // Keyboard shortcuts while drawing polygon or rectangle (Enter, Backspace, Escape)
+  useEffect(() => {
+    if (toolMode !== 'DRAW_POLYGON' && toolMode !== 'DRAW_RECT') return;
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      const tag = (e.target as HTMLElement | null)?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        setDraftPolygonPoints([]);
+        setIsDrawingRect(false);
+        setRectStartPoint(null);
+        setRectCurrentPoint(null);
+        rectStartRef.current = null;
+        setToolMode('SELECT');
+        notify('Đã hủy thao tác vẽ khung.');
+      } else if (
+        toolMode === 'DRAW_POLYGON' &&
+        (e.key === 'Backspace' || ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z'))
+      ) {
+        if (draftPolygonPoints.length > 0) {
+          e.preventDefault();
+          setDraftPolygonPoints((prev) => prev.slice(0, -1));
+        }
+      } else if (toolMode === 'DRAW_POLYGON' && e.key === 'Enter') {
+        if (draftPolygonPoints.length >= 3) {
+          e.preventDefault();
+          finalizeDraftPolygon(draftPolygonPoints);
+        }
+      }
+    };
+
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [toolMode, draftPolygonPoints, finalizeDraftPolygon, notify]);
+
+  // Cleanup hover rAF on unmount
+  useEffect(() => {
+    return () => {
+      if (hoverRafRef.current !== null) {
+        cancelAnimationFrame(hoverRafRef.current);
+      }
+    };
+  }, []);
+
+  const handleSvgPointerMove = (e: React.PointerEvent<SVGSVGElement>) => {
+    const clientX = e.clientX;
+    const clientY = e.clientY;
+    if (hoverRafRef.current !== null) return;
+    hoverRafRef.current = requestAnimationFrame(() => {
+      hoverRafRef.current = null;
+      setHoverPoint(getNormalizedCoords(clientX, clientY));
+    });
+  };
+
+  const handleSvgPointerLeave = () => {
+    if (hoverRafRef.current !== null) {
+      cancelAnimationFrame(hoverRafRef.current);
+      hoverRafRef.current = null;
+    }
+    setHoverPoint(null);
   };
 
   const handleSvgClick = (e: React.MouseEvent<SVGSVGElement>) => {
-    if (isDragging) return;
-    if (toolMode === 'DRAW_POLYGON') {
-      const point = getNormalizedPoint(e);
-      // If clicking near first point, close polygon
-      if (draftPolygonPoints.length >= 3) {
-        const first = draftPolygonPoints[0];
-        const dist = Math.hypot(first[0] - point[0], first[1] - point[1]);
-        if (dist < 0.04) {
-          // Close polygon
-          if (!activeCamera) return;
-          const newZone: Zone = {
-            id: `zone-${Date.now()}`,
-            name: `Khu vực mới ${zones.length + 1}`,
-            camera_id: activeCamera.camera_code || activeCamera._id,
-            type: 'POLYGON',
-            points: draftPolygonPoints,
-            color: '#00f0ff',
-            is_active: true,
-          };
-          setZones((prev) => [...prev, newZone]);
-          setDraftPolygonPoints([]);
-          setToolMode('SELECT');
-          setSelectedZoneIndex(zones.length);
-          return;
+    if (isDragging || toolMode !== 'DRAW_POLYGON') return;
+    const point = getNormalizedCoords(e.clientX, e.clientY);
+
+    if (draftPolygonPoints.length >= 3) {
+      const first = draftPolygonPoints[0];
+      const dist = Math.hypot(first[0] - point[0], first[1] - point[1]);
+      if (dist < SNAP_CLOSE_DIST) {
+        finalizeDraftPolygon(draftPolygonPoints);
+        return;
+      }
+    }
+
+    setDraftPolygonPoints((prev) => {
+      if (prev.length > 0) {
+        const last = prev[prev.length - 1];
+        if (Math.hypot(last[0] - point[0], last[1] - point[1]) < 0.008) {
+          return prev;
         }
       }
-      setDraftPolygonPoints((prev) => [...prev, point]);
+      return [...prev, point];
+    });
+  };
+
+  const handleSvgDoubleClick = (e: React.MouseEvent<SVGSVGElement>) => {
+    if (toolMode === 'DRAW_POLYGON' && draftPolygonPoints.length >= 3) {
+      e.preventDefault();
+      e.stopPropagation();
+      finalizeDraftPolygon(draftPolygonPoints);
     }
   };
 
-  const handleSvgMouseDown = (e: React.MouseEvent<SVGSVGElement>) => {
+  // Start smooth rectangle drag with global window pointer tracking
+  const handleSvgPointerDown = (e: React.PointerEvent<SVGSVGElement>) => {
+    if (e.button !== 0) return;
     if (toolMode === 'DRAW_RECT') {
-      setIsDrawingRect(true);
-      const start = getNormalizedPoint(e);
+      e.preventDefault();
+      const start = getNormalizedCoords(e.clientX, e.clientY);
+      rectStartRef.current = start;
       setRectStartPoint(start);
       setRectCurrentPoint(start);
+      setIsDrawingRect(true);
     }
   };
 
-  const handleSvgMouseMove = (e: React.MouseEvent<SVGSVGElement>) => {
-    if (toolMode === 'DRAW_RECT' && isDrawingRect) {
-      const current = getNormalizedPoint(e);
-      setRectCurrentPoint(current);
-    }
-  };
+  // Global 60fps rAF Rectangle Drawing lifecycle (never drops drag if pointer leaves SVG)
+  useEffect(() => {
+    if (!isDrawingRect) return;
 
-  const handleSvgMouseUp = (e: React.MouseEvent<SVGSVGElement>) => {
-    if (toolMode === 'DRAW_RECT' && isDrawingRect && rectStartPoint && activeCamera) {
-      const end = getNormalizedPoint(e);
-      const minX = Math.min(rectStartPoint[0], end[0]);
-      const maxX = Math.max(rectStartPoint[0], end[0]);
-      const minY = Math.min(rectStartPoint[1], end[1]);
-      const maxY = Math.max(rectStartPoint[1], end[1]);
+    let rafId: number | null = null;
+    let latestClient: { x: number; y: number } | null = null;
 
-      // Only create if rectangle has area
-      if (maxX - minX > 0.04 && maxY - minY > 0.04) {
-        const rectPoints: ZonePoint[] = [
-          [minX, minY],
-          [maxX, minY],
-          [maxX, maxY],
-          [minX, maxY],
-        ];
-        const newZone: Zone = {
-          id: `zone-${Date.now()}`,
-          name: `Khu vực hình chữ nhật ${zones.length + 1}`,
-          camera_id: activeCamera.camera_code || activeCamera._id,
-          type: 'RECTANGLE',
-          points: rectPoints,
-          color: '#10b981',
-          is_active: true,
-        };
-        setZones((prev) => [...prev, newZone]);
-        setSelectedZoneIndex(zones.length);
+    const flushRectMove = () => {
+      rafId = null;
+      if (!latestClient) return;
+      const pt = getNormalizedCoords(latestClient.x, latestClient.y);
+      setRectCurrentPoint(pt);
+    };
+
+    const onWinPointerMove = (e: PointerEvent) => {
+      latestClient = { x: e.clientX, y: e.clientY };
+      if (rafId === null) {
+        rafId = requestAnimationFrame(flushRectMove);
       }
+    };
+
+    const onWinPointerUp = (e: PointerEvent) => {
+      if (rafId !== null) {
+        cancelAnimationFrame(rafId);
+        rafId = null;
+      }
+      const start = rectStartRef.current;
+      if (start) {
+        const end = getNormalizedCoords(e.clientX, e.clientY);
+        const minX = Math.min(start[0], end[0]);
+        const maxX = Math.max(start[0], end[0]);
+        const minY = Math.min(start[1], end[1]);
+        const maxY = Math.max(start[1], end[1]);
+
+        if (maxX - minX >= 0.018 && maxY - minY >= 0.018) {
+          const curZones = zonesRef.current;
+          const swatch =
+            ZONE_COLOR_SWATCHES[curZones.length % ZONE_COLOR_SWATCHES.length];
+          const newZone = withZoneDefaults(
+            {
+              name: `Khung chữ nhật ${curZones.length + 1}`,
+              camera_id: activeCamCode,
+              type: 'RECTANGLE',
+              points: [
+                [minX, minY],
+                [maxX, minY],
+                [maxX, maxY],
+                [minX, maxY],
+              ],
+              color: swatch,
+              is_active: true,
+            },
+            activeCamCode,
+          );
+          commitZones([...curZones, newZone], {
+            dirty: true,
+            nextSelectedIdx: curZones.length,
+          });
+          notify(`Đã tạo và lưu "${newZone.name}" — kéo các góc trắng để tinh chỉnh.`);
+          setToolMode('SELECT');
+        } else {
+          notify('Hãy nhấn giữ chuột và kéo rộng hơn một chút để tạo khung chữ nhật.');
+        }
+      }
+      rectStartRef.current = null;
       setIsDrawingRect(false);
       setRectStartPoint(null);
       setRectCurrentPoint(null);
-      setToolMode('SELECT');
-    }
-  };
+    };
 
-  // Start dragging a specific vertex with zero jumping
+    window.addEventListener('pointermove', onWinPointerMove, { passive: true });
+    window.addEventListener('pointerup', onWinPointerUp);
+    window.addEventListener('pointercancel', onWinPointerUp);
+    return () => {
+      if (rafId !== null) cancelAnimationFrame(rafId);
+      window.removeEventListener('pointermove', onWinPointerMove);
+      window.removeEventListener('pointerup', onWinPointerUp);
+      window.removeEventListener('pointercancel', onWinPointerUp);
+    };
+  }, [isDrawingRect, activeCamCode, getNormalizedCoords, commitZones, notify]);
+
   const handleVertexPointerDown = (
     e: React.PointerEvent<SVGCircleElement>,
     zoneIdx: number,
-    vertexIdx: number
+    vertexIdx: number,
   ) => {
+    if (toolMode === 'DRAW_POLYGON' || toolMode === 'DRAW_RECT') return;
     e.stopPropagation();
     e.preventDefault();
     setSelectedZoneIndex(zoneIdx);
-    setToolMode('EDIT_VERTEX');
-
     const targetZone = zones[zoneIdx];
     if (!targetZone) return;
-
     const [curX, curY] = getNormalizedCoords(e.clientX, e.clientY);
     dragRef.current = {
       type: 'VERTEX',
@@ -675,44 +1353,102 @@ export default function ZoneMonitoringStudio({
       vertexIdx,
       startX: curX,
       startY: curY,
+      startClientX: e.clientX,
+      startClientY: e.clientY,
+      movedBeyondDeadzone: true,
       origPoints: targetZone.points.map((p) => [p[0], p[1]]),
     };
+    setActiveDragVertex({ zoneIdx, vertexIdx });
     setIsDragging(true);
   };
 
-  // Start dragging the entire zone polygon (move whole zone)
+  // One-motion Midpoint '+' Split & Drag: inserts new vertex on pointerdown and immediately drags it!
+  const handleMidpointPointerDown = (
+    e: React.PointerEvent<SVGGElement>,
+    zoneIdx: number,
+    edgeIdx: number,
+    midPoint: ZonePoint,
+  ) => {
+    if (toolMode === 'DRAW_POLYGON' || toolMode === 'DRAW_RECT') return;
+    e.stopPropagation();
+    e.preventDefault();
+    const targetZone = zones[zoneIdx];
+    if (!targetZone) return;
+
+    const insertedIdx = edgeIdx + 1;
+    const nextPoints: ZonePoint[] = [...targetZone.points];
+    nextPoints.splice(insertedIdx, 0, midPoint);
+
+    commitZones(
+      (prev) =>
+        prev.map((z, i) =>
+          i === zoneIdx ? { ...z, type: 'POLYGON', points: nextPoints } : z,
+        ),
+      { dirty: true, nextSelectedIdx: zoneIdx },
+    );
+
+    const [curX, curY] = getNormalizedCoords(e.clientX, e.clientY);
+    dragRef.current = {
+      type: 'VERTEX',
+      zoneIdx,
+      vertexIdx: insertedIdx,
+      startX: curX,
+      startY: curY,
+      startClientX: e.clientX,
+      startClientY: e.clientY,
+      movedBeyondDeadzone: true,
+      origPoints: nextPoints.map((p) => [p[0], p[1]]),
+    };
+    setActiveDragVertex({ zoneIdx, vertexIdx: insertedIdx });
+    setIsDragging(true);
+  };
+
   const handleZonePointerDown = (
     e: React.PointerEvent<SVGPolygonElement>,
-    zoneIdx: number
+    zoneIdx: number,
   ) => {
     if (toolMode === 'DRAW_POLYGON' || toolMode === 'DRAW_RECT') return;
     e.stopPropagation();
     e.preventDefault();
     setSelectedZoneIndex(zoneIdx);
-    setToolMode('EDIT_VERTEX');
-
     const targetZone = zones[zoneIdx];
     if (!targetZone) return;
-
     const [curX, curY] = getNormalizedCoords(e.clientX, e.clientY);
     dragRef.current = {
       type: 'ZONE',
       zoneIdx,
       startX: curX,
       startY: curY,
+      startClientX: e.clientX,
+      startClientY: e.clientY,
+      movedBeyondDeadzone: false,
       origPoints: targetZone.points.map((p) => [p[0], p[1]]),
     };
     setIsDragging(true);
   };
 
-  // Global PointerMove and PointerUp handlers on window for buttery smooth 60fps tracking
+  // Global 60fps rAF-batched Vertex & Whole-Polygon Dragging with 3.5px click deadzone
   useEffect(() => {
     if (!isDragging) return;
 
-    const handleGlobalPointerMove = (e: PointerEvent) => {
-      if (!dragRef.current || !svgRef.current) return;
-      const [curX, curY] = getNormalizedCoords(e.clientX, e.clientY);
-      const { type, zoneIdx, vertexIdx, startX, startY, origPoints } = dragRef.current;
+    let rafId: number | null = null;
+    let latestClient: { x: number; y: number } | null = null;
+
+    const applyDragAt = (clientX: number, clientY: number) => {
+      const session = dragRef.current;
+      if (!session || !svgRef.current) return;
+
+      if (!session.movedBeyondDeadzone) {
+        const pixelDist = Math.hypot(
+          clientX - session.startClientX,
+          clientY - session.startClientY,
+        );
+        if (pixelDist < DRAG_DEADZONE_PX) return;
+        session.movedBeyondDeadzone = true;
+      }
+
+      const [curX, curY] = getNormalizedCoords(clientX, clientY);
+      const { type, zoneIdx, vertexIdx, startX, startY, origPoints } = session;
       const dx = curX - startX;
       const dy = curY - startY;
 
@@ -721,20 +1457,19 @@ export default function ZoneMonitoringStudio({
         if (!orig) return;
         const targetX = Math.max(0.005, Math.min(0.995, orig[0] + dx));
         const targetY = Math.max(0.005, Math.min(0.995, orig[1] + dy));
-
-        setZones((prev) =>
+        const roundedPt: ZonePoint = [
+          Math.round(targetX * 10000) / 10000,
+          Math.round(targetY * 10000) / 10000,
+        ];
+        commitZones((prev) =>
           prev.map((z, idx) => {
             if (idx !== zoneIdx) return z;
             const nextPts = [...z.points];
-            nextPts[vertexIdx] = [
-              Math.round(targetX * 1000) / 1000,
-              Math.round(targetY * 1000) / 1000,
-            ];
+            nextPts[vertexIdx] = roundedPt;
             return { ...z, points: nextPts };
-          })
+          }),
         );
       } else if (type === 'ZONE') {
-        // Move whole zone with boundary clamping
         let clampedDx = dx;
         let clampedDy = dy;
         for (const [ox, oy] of origPoints) {
@@ -743,1147 +1478,1290 @@ export default function ZoneMonitoringStudio({
           if (oy + clampedDy < 0.005) clampedDy = 0.005 - oy;
           if (oy + clampedDy > 0.995) clampedDy = 0.995 - oy;
         }
-
-        setZones((prev) =>
+        commitZones((prev) =>
           prev.map((z, idx) => {
             if (idx !== zoneIdx) return z;
             const nextPts: ZonePoint[] = origPoints.map(([ox, oy]) => [
-              Math.round((ox + clampedDx) * 1000) / 1000,
-              Math.round((oy + clampedDy) * 1000) / 1000,
+              Math.round((ox + clampedDx) * 10000) / 10000,
+              Math.round((oy + clampedDy) * 10000) / 10000,
             ]);
             return { ...z, points: nextPts };
-          })
+          }),
         );
+      }
+    };
+
+    const flushDragFrame = () => {
+      rafId = null;
+      if (!latestClient) return;
+      applyDragAt(latestClient.x, latestClient.y);
+    };
+
+    const handleGlobalPointerMove = (e: PointerEvent) => {
+      latestClient = { x: e.clientX, y: e.clientY };
+      if (rafId === null) {
+        rafId = requestAnimationFrame(flushDragFrame);
       }
     };
 
     const handleGlobalPointerUp = () => {
+      if (rafId !== null) {
+        cancelAnimationFrame(rafId);
+        rafId = null;
+        if (latestClient) {
+          applyDragAt(latestClient.x, latestClient.y);
+        }
+      }
       dragRef.current = null;
+      setActiveDragVertex(null);
       setIsDragging(false);
-      document.body.style.userSelect = '';
-      document.body.style.cursor = '';
     };
 
-    document.body.style.userSelect = 'none';
-    document.body.style.cursor = dragRef.current?.type === 'ZONE' ? 'move' : 'grabbing';
-
-    window.addEventListener('pointermove', handleGlobalPointerMove, { passive: true });
+    window.addEventListener('pointermove', handleGlobalPointerMove, {
+      passive: true,
+    });
     window.addEventListener('pointerup', handleGlobalPointerUp);
     window.addEventListener('pointercancel', handleGlobalPointerUp);
-
     return () => {
+      if (rafId !== null) cancelAnimationFrame(rafId);
       window.removeEventListener('pointermove', handleGlobalPointerMove);
       window.removeEventListener('pointerup', handleGlobalPointerUp);
       window.removeEventListener('pointercancel', handleGlobalPointerUp);
-      document.body.style.userSelect = '';
-      document.body.style.cursor = '';
     };
-  }, [isDragging, getNormalizedCoords]);
+  }, [isDragging, getNormalizedCoords, commitZones]);
 
-  // Toggle AI Pipeline for camera
+  const handleOpenPersonDossier = async (personId: string) => {
+    if (isSimulating || !isRealCamera) {
+      notify('Hồ sơ chi tiết chỉ khả dụng khi theo dõi camera thực.');
+      return;
+    }
+
+    let found = personProfiles.find((p) => p.person_id === personId);
+    if (!found) {
+      const liveTrack = aiTrackingData?.tracks?.find(
+        (t) => (t.person_id || t.id) === personId,
+      );
+      const newDossier: PersonProfile = {
+        person_id: personId,
+        name: `Người #${personId.replace('PERSON-', '')}`,
+        camera_id: activeCamCode,
+        avatar_url: liveTrack?.avatar || activeCamera?.snapshot_url || '',
+        dominant_color: sanitizeZoneColor(liveTrack?.dominant_color),
+        confidence: liveTrack?.confidence ?? 95,
+        first_seen_at: new Date().toISOString(),
+        last_seen_at: new Date().toISOString(),
+        current_zone: currentZone?.name || 'Khu vực giám sát',
+        is_present: true,
+        is_locked: false,
+        total_dwell_seconds: 0,
+        body_attributes: liveTrack?.body_attributes,
+        timeline: [
+          {
+            timestamp: new Date().toISOString(),
+            event: 'ENTRY',
+            zone_name: currentZone?.name || 'Khu vực giám sát',
+            camera_code: activeCamCode,
+            description: 'Phát hiện trong vùng quan sát',
+          },
+        ],
+      };
+      try {
+        const saved = await upsertPerson(newDossier);
+        if (saved) {
+          found = saved;
+          setPersonProfiles((prev) => [
+            saved,
+            ...prev.filter((p) => p.person_id !== saved.person_id),
+          ]);
+        }
+      } catch {
+        found = newDossier;
+      }
+    }
+    if (found) {
+      setSelectedPersonForModal(found);
+      setIsPersonModalOpen(true);
+    }
+  };
+
   const handleToggleAi = async () => {
     if (!activeCamera || isAiToggling) return;
-    setIsAiToggling(true);
-    const currentlyActive = Boolean(activeCamera.ai_process_info?.process_id);
-    const optimistic: Camera = {
-      ...activeCamera,
-      ai_process_info: currentlyActive
-        ? undefined
-        : { process_id: Math.floor(Math.random() * 900 + 100), started_at: new Date().toISOString() },
-    };
+    if (!isRealCamera) {
+      notify(
+        'Vui lòng kết nối camera thật trong quản lý thiết bị trước khi bật AI Tracking.',
+      );
+      return;
+    }
 
-    dispatch(optimisticUpdateCamera(optimistic));
+    setIsAiToggling(true);
+    const currentlyActive = isCameraAiActive(activeCamera);
 
     try {
-      if (!currentlyActive && activeCamera.url_rtsp) {
-        await fetch(`${ENV_CONFIG.AI_BASE_URL}/tracking/process`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            url_rtsp: activeCamera.url_rtsp,
-            camera_id: activeCamera.camera_code || activeCamera._id,
-            location_id: activeCamera.location_id || 'Zone A',
-            list_zone: [],
-          }),
-        });
-      } else if (currentlyActive && activeCamera.url_rtsp) {
-        await fetch(
-          `${ENV_CONFIG.AI_BASE_URL}/tracking/stopped?url_rtsp=${encodeURIComponent(activeCamera.url_rtsp)}`
+      const updated = await dispatch(
+        currentlyActive
+          ? stopCameraAi(activeCamera._id)
+          : startCameraAi(activeCamera._id),
+      ).unwrap();
+
+      if (currentlyActive) {
+        notify(`Đã tắt AI Tracking cho ${updated.camera_code}.`);
+      } else {
+        notify(
+          `Đã bật AI Tracking cho ${updated.camera_code} (PID: ${updated.ai_process_info?.process_id}).`,
         );
       }
-
-      await dispatch(
-        updateCamera({
-          id: activeCamera._id,
-          payload: { ai_process_info: optimistic.ai_process_info } as any,
-        })
-      ).unwrap();
-    } catch (err) {
-      console.error('Failed to toggle AI:', err);
-      dispatch(optimisticUpdateCamera(activeCamera));
+    } catch (err: any) {
+      notify(
+        typeof err === 'string'
+          ? err
+          : `Không thể ${currentlyActive ? 'tắt' : 'bật'} AI Tracking cho ${activeCamera.camera_code}.`,
+      );
     } finally {
       setIsAiToggling(false);
     }
   };
 
-  // Video feed URL
-  const videoFeedUrl = useMemo(() => {
-    if (!activeCamera?.url_rtsp) return '';
-    if (isLiveStream) {
-      return `${ENV_CONFIG.AI_BASE_URL}/tracking/live?url_rtsp=${encodeURIComponent(activeCamera.url_rtsp)}`;
+  const stageImageUrl = useMemo(() => {
+    if (useRefImageFallback || !activeCamera || !isRealCamera) {
+      return '/camera-reference.png';
     }
-    return `${ENV_CONFIG.AI_BASE_URL}/tracking/snapshot?url_rtsp=${encodeURIComponent(
-      activeCamera.url_rtsp
-    )}&t=${snapshotTimestamp}`;
-  }, [activeCamera, isLiveStream, snapshotTimestamp]);
+    if (showLiveStage) {
+      return getCameraLiveProxyUrl(activeCamera._id);
+    }
+    if (activeCamera.snapshot_url) return activeCamera.snapshot_url;
+    return getCameraSnapshotProxyUrl(activeCamera._id);
+  }, [activeCamera, isRealCamera, useRefImageFallback, showLiveStage]);
+
+  // Derived snap & rubber-band state while drawing a polygon
+  const isSnappingFirstVertex = useMemo(() => {
+    if (
+      toolMode !== 'DRAW_POLYGON' ||
+      draftPolygonPoints.length < 3 ||
+      !hoverPoint
+    ) {
+      return false;
+    }
+    const first = draftPolygonPoints[0];
+    return (
+      Math.hypot(first[0] - hoverPoint[0], first[1] - hoverPoint[1]) <
+      SNAP_CLOSE_DIST
+    );
+  }, [toolMode, draftPolygonPoints, hoverPoint]);
+
+  const effectiveDraftCursor: ZonePoint | null = useMemo(() => {
+    if (toolMode !== 'DRAW_POLYGON' || !hoverPoint) return null;
+    if (isSnappingFirstVertex && draftPolygonPoints.length >= 3) {
+      return draftPolygonPoints[0];
+    }
+    return hoverPoint;
+  }, [toolMode, hoverPoint, isSnappingFirstVertex, draftPolygonPoints]);
+
+  const isSelectMode = toolMode === 'SELECT' || toolMode === 'EDIT_VERTEX';
+  const isDrawingTool = toolMode === 'DRAW_POLYGON' || toolMode === 'DRAW_RECT';
+  const hideZoneLabels = isDrawingTool || isDragging || isDrawingRect;
 
   return (
-    <div
-      ref={studioContainerRef}
-      className={`zone-studio flex flex-col gap-5 ${isFullscreen ? 'fixed inset-0 z-50 bg-[#080A0D] p-6 overflow-y-auto' : ''
-        }`}
-    >
-      {/* 1. Header Toolbar */}
-      <div className="card-panel flex flex-wrap items-center justify-between gap-4 py-3.5 px-5">
-        <div className="flex items-center gap-4">
-          <div className="w-10 h-10 rounded-xl bg-cyan-500/10 border border-cyan-500/30 flex items-center justify-center text-cyan-400 shrink-0">
-            <Sliders size={20} />
-          </div>
-          <div>
-            <div className="flex items-center gap-2.5">
-              <h2 className="text-base font-bold text-[var(--color-primary)] tracking-wide">
-                STUDIO THIẾT LẬP VÙNG & NHẬN DIỆN KHU VỰC
-              </h2>
-              <span className="text-[10px] font-mono px-2 py-0.5 rounded-full bg-cyan-500/10 text-cyan-400 border border-cyan-500/20">
-                REAL-TIME OCCUPANCY
-              </span>
-            </div>
-            <p className="text-xs text-[var(--color-secondary)]">
-              Phóng to màn hình camera, vẽ vùng giám sát đa giác và nhận diện trạng thái CÓ NGƯỜI / ĐANG TRỐNG thời gian thực.
-            </p>
-          </div>
+    <div>
+      {localToast && (
+        <div className="toast" role="status">
+          {localToast}
         </div>
+      )}
 
-        {/* Camera Selector & Actions */}
-        <div className="flex items-center flex-wrap gap-2.5">
-          {/* Camera Dropdown */}
-          <div className="flex items-center gap-2 bg-[var(--color-neutral)] px-3 py-1.5 rounded-lg border border-[var(--color-border)]">
-            <CameraIcon size={14} className="text-cyan-400" />
+      {/* Minimalist Single-Row Action & Tool Bar */}
+      <section className="su-zone-bar">
+        <div className="su-zone-bar-group">
+          {cameras.length > 1 && (
             <select
-              value={selectedCameraId}
+              aria-label="Chọn camera thiết lập vùng"
+              className="su-select"
+              style={{ width: 'auto', height: 34, padding: '0 10px', fontSize: 13 }}
+              value={activeCamera?._id || ''}
               onChange={(e) => setSelectedCameraId(e.target.value)}
-              className="bg-transparent text-xs text-[var(--color-primary)] font-medium outline-none cursor-pointer"
             >
               {cameras.map((c) => (
-                <option key={c._id} value={c._id} className="bg-[#12161F]">
-                  {c.name} ({c.camera_code})
+                <option key={c._id} value={c._id}>
+                  {c.camera_code} · {c.name}
                 </option>
               ))}
             </select>
-          </div>
+          )}
 
-          {/* Toggle AI Pipeline */}
-          <button
-            type="button"
-            onClick={handleToggleAi}
-            disabled={isAiToggling}
-            className={`btn btn-sm flex items-center gap-2 ${isAiActive
-              ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40 hover:bg-emerald-500/30'
-              : 'btn-secondary'
-              }`}
-            title="Bật/Tắt tiến trình AI YOLOv8 + ByteTrack"
-          >
-            <div
-              className={`w-2 h-2 rounded-full ${isAiActive ? 'bg-emerald-400 animate-pulse' : 'bg-slate-500'
-                }`}
-            />
-            {isAiActive ? 'AI Đang Chạy' : 'Bật AI Tracking'}
-          </button>
-
-          {/* Test & Simulation Mode */}
-          <button
-            type="button"
-            onClick={() => setIsSimulating(!isSimulating)}
-            className={`btn btn-sm flex items-center gap-1.5 transition-all ${isSimulating
-              ? 'bg-amber-500/25 text-amber-300 border border-amber-500/50 hover:bg-amber-500/35 shadow-lg shadow-amber-500/10'
-              : 'btn-secondary text-amber-400 hover:border-amber-400/60'
-              }`}
-            title="Kích hoạt mô phỏng nhận diện người AI để kiểm tra ReID, Bounding Box và khu vực"
-          >
-            <Bot size={14} className={isSimulating ? 'animate-bounce text-amber-300' : ''} />
-            {isSimulating ? 'Đang Test ReID (Dừng)' : 'Test Nhận Diện Người'}
-          </button>
-
-          {/* Save Zones */}
-          <button
-            type="button"
-            onClick={handleSaveZones}
-            className={`btn btn-sm flex items-center gap-1.5 ${saveSuccess
-              ? 'bg-emerald-600 text-white'
-              : 'btn-primary'
-              }`}
-          >
-            {saveSuccess ? <CheckCircle2 size={14} /> : <Save size={14} />}
-            {saveSuccess ? 'Đã Lưu!' : 'Lưu Cấu Hình'}
-          </button>
-
-          {/* Fullscreen Toggle */}
-          <button
-            type="button"
-            onClick={() => setIsFullscreen(!isFullscreen)}
-            className="btn btn-secondary btn-sm"
-            title={isFullscreen ? 'Thu nhỏ cửa sổ' : 'Phóng to toàn màn hình'}
-          >
-            {isFullscreen ? <Minimize2 size={14} /> : <Maximize2 size={14} />}
-          </button>
-        </div>
-      </div>
-
-      {/* 2. Top Telemetry KPI Bar */}
-      <div className="grid grid-cols-2 md:grid-cols-4 gap-3.5">
-        <div className="card-panel py-3.5 px-4 flex items-center justify-between border-l-2 border-l-cyan-400">
-          <div>
-            <span className="text-[11px] font-mono uppercase text-[var(--color-secondary)]">Tổng Số Khu Vực</span>
-            <div className="text-xl font-bold font-mono text-[var(--color-primary)] mt-0.5">
-              {String(totalZones).padStart(2, '0')}
-            </div>
-          </div>
-          <Layers size={22} className="text-cyan-400/80" />
-        </div>
-
-        <div className="card-panel py-3.5 px-4 flex items-center justify-between border-l-2 border-l-rose-500 bg-rose-500/5">
-          <div>
-            <div className="flex items-center gap-1.5">
-              <span className="text-[11px] font-mono uppercase text-rose-300">Khu Vực Có Người</span>
-              <span className="w-2 h-2 rounded-full bg-rose-500 animate-ping" />
-            </div>
-            <div className="text-xl font-bold font-mono text-rose-400 mt-0.5">
-              {String(occupiedZonesCount).padStart(2, '0')}
-            </div>
-          </div>
-          <AlertTriangle size={22} className="text-rose-400" />
-        </div>
-
-        <div className="card-panel py-3.5 px-4 flex items-center justify-between border-l-2 border-l-emerald-500 bg-emerald-500/5">
-          <div>
-            <span className="text-[11px] font-mono uppercase text-emerald-300">Khu Vực Đang Trống</span>
-            <div className="text-xl font-bold font-mono text-emerald-400 mt-0.5">
-              {String(vacantZonesCount).padStart(2, '0')}
-            </div>
-          </div>
-          <CheckCircle2 size={22} className="text-emerald-400" />
-        </div>
-
-        <div className="card-panel py-3.5 px-4 flex items-center justify-between border-l-2 border-l-amber-400">
-          <div>
-            <span className="text-[11px] font-mono uppercase text-[var(--color-secondary)]">Người Phát Hiện (AI)</span>
-            <div className="text-xl font-bold font-mono text-amber-400 mt-0.5">
-              {String(totalPersonsDetected).padStart(2, '0')}
-            </div>
-          </div>
-          <Users size={22} className="text-amber-400/80" />
-        </div>
-      </div>
-
-      {/* 3. Main Workspace: Video Canvas & Setup Studio */}
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
-        {/* Left Column: Enlarged Camera Monitor & Drawing Surface (8 cols) */}
-        <div className="lg:col-span-8 flex flex-col gap-3">
-          {/* Video Control Bar */}
-          <div className="flex items-center justify-between bg-[var(--color-card)] px-4 py-2 rounded-t-xl border border-[var(--color-border)] text-xs">
-            <div className="flex items-center gap-2">
-              <span className="font-semibold text-[var(--color-primary)]">
-                {activeCamera?.name || 'Camera Preview'}
-              </span>
-              <span className="font-mono text-[11px] text-cyan-400 bg-cyan-500/10 px-2 py-0.5 rounded border border-cyan-500/20">
-                {activeCamera?.camera_code}
-              </span>
-              <span className="text-slate-500 font-mono">
-                {activeCamera?.resolution?.width}x{activeCamera?.resolution?.height}
-              </span>
-            </div>
-
-            <div className="flex items-center gap-2">
-              <button
-                type="button"
-                onClick={() => setIsLiveStream(!isLiveStream)}
-                className={`px-2.5 py-1 rounded text-xs font-mono transition-colors ${isLiveStream
-                  ? 'bg-cyan-500/20 text-cyan-300 border border-cyan-500/30'
-                  : 'text-slate-400 hover:text-white'
-                  }`}
-              >
-                {isLiveStream ? '● MJPEG LIVE' : '○ SNAPSHOT'}
-              </button>
-              <button
-                type="button"
-                onClick={() => setSnapshotTimestamp(Date.now())}
-                className="p-1 text-slate-400 hover:text-white transition-colors"
-                title="Làm mới khung hình"
-              >
-                <RefreshCw size={13} />
-              </button>
-            </div>
-          </div>
-
-          {/* Interactive Screen Frame */}
-          <div
-            ref={videoBoxRef}
-            className="relative w-full aspect-[16/9] bg-[#05070A] rounded-b-xl overflow-hidden border border-t-0 border-[var(--color-border)] shadow-2xl select-none"
-          >
-            {/* Background Grid Pattern */}
-            <div
-              className="absolute inset-0 opacity-10 pointer-events-none"
-              style={{
-                backgroundImage:
-                  'linear-gradient(to right, #00f0ff 1px, transparent 1px), linear-gradient(to bottom, #00f0ff 1px, transparent 1px)',
-                backgroundSize: '40px 40px',
+          <div className="su-zone-tools" role="group" aria-label="Công cụ vẽ vùng">
+            <button
+              type="button"
+              className={`su-tab ${isSelectMode ? 'active' : ''}`}
+              aria-pressed={isSelectMode}
+              onClick={() => {
+                if (toolMode === 'DRAW_POLYGON' && draftPolygonPoints.length >= 3) {
+                  finalizeDraftPolygon(draftPolygonPoints);
+                  return;
+                }
+                setToolMode('SELECT');
+                setDraftPolygonPoints([]);
+                setIsDrawingRect(false);
               }}
-            />
-
-            {/* Base Snapshot Layer (Always loaded immediately) */}
-            {activeCamera?.snapshot_url ? (
-              <img
-                src={activeCamera.snapshot_url}
-                alt="Base Snapshot"
-                className="absolute inset-0 w-full h-full object-fill pointer-events-none"
-              />
-            ) : null}
-
-            {/* Dynamic Live Camera Stream / Fresh Snapshot */}
-            {videoFeedUrl ? (
-              <img
-                key={`${videoFeedUrl}-${snapshotTimestamp}`}
-                src={videoFeedUrl}
-                alt="Live Camera Feed"
-                className="absolute inset-0 w-full h-full object-fill pointer-events-none"
-                onError={(e) => {
-                  // If live stream is still connecting, hide this img so base snapshot remains visible
-                  (e.target as HTMLElement).style.display = 'none';
-                }}
-              />
-            ) : null}
-
-            {/* SVG OVERLAY: Zones, Vertex Handles & AI Bounding Boxes */}
-            <svg
-              ref={svgRef}
-              className={`absolute inset-0 w-full h-full ${isDragging
-                ? 'cursor-grabbing select-none'
-                : toolMode === 'DRAW_POLYGON' || toolMode === 'DRAW_RECT'
-                  ? 'cursor-crosshair'
-                  : 'cursor-default'
-                }`}
-              viewBox="0 0 1000 1000"
-              preserveAspectRatio="none"
-              onClick={handleSvgClick}
-              onMouseDown={handleSvgMouseDown}
-              onMouseUp={handleSvgMouseUp}
-              onMouseMove={handleSvgMouseMove}
+              title="Chọn vùng, kéo di chuyển cả khung hoặc kéo từng góc"
             >
-              <defs>
-                <filter id="glow-rose" x="-20%" y="-20%" width="140%" height="140%">
-                  <feGaussianBlur stdDeviation="6" result="blur" />
-                  <feComposite in="SourceGraphic" in2="blur" operator="over" />
-                </filter>
-                <filter id="glow-cyan" x="-20%" y="-20%" width="140%" height="140%">
-                  <feGaussianBlur stdDeviation="4" result="blur" />
-                  <feComposite in="SourceGraphic" in2="blur" operator="over" />
-                </filter>
-              </defs>
+              ↖ Chọn
+            </button>
 
-              {/* 1. Render Defined Monitoring Zones */}
-              {zoneOccupancyStates.map((os, zoneIdx) => {
-                const { zone, status, occupied_count } = os;
-                if (!zone.points || zone.points.length < 3) return null;
+            <button
+              type="button"
+              className={`su-tab ${toolMode === 'DRAW_RECT' ? 'active' : ''}`}
+              aria-pressed={toolMode === 'DRAW_RECT'}
+              onClick={() => {
+                setToolMode('DRAW_RECT');
+                setDraftPolygonPoints([]);
+                setIsDrawingRect(false);
+              }}
+              title="Nhấn giữ và kéo chuột để tạo nhanh khung chữ nhật"
+            >
+              □ Chữ nhật
+            </button>
 
-                const isSelected = selectedZoneIndex === zoneIdx;
-                const isOccupied = status === 'OCCUPIED';
+            <button
+              type="button"
+              className={`su-tab ${toolMode === 'DRAW_POLYGON' ? 'active' : ''}`}
+              aria-pressed={toolMode === 'DRAW_POLYGON'}
+              onClick={() => {
+                setToolMode('DRAW_POLYGON');
+                setDraftPolygonPoints([]);
+                setIsDrawingRect(false);
+              }}
+              title="Chấm từng đỉnh đa giác, nhấp điểm đầu hoặc Enter để khép"
+            >
+              ◇ Đa giác
+            </button>
+          </div>
 
-                // Points string for SVG polygon
-                const pointsStr = zone.points
-                  .map((p) => `${p[0] * 1000},${p[1] * 1000}`)
-                  .join(' ');
-
-                const center = getPolygonCenter(zone.points);
-
-                // Dynamic thermal density color based on occupied_count
-                let strokeColor = zone.color || '#10b981';
-                let fillColor = `${zone.color || '#10b981'}15`;
-                let statusLabel = 'ĐANG TRỐNG';
-
-                if (occupied_count === 1) {
-                  strokeColor = '#06b6d4'; // Cyan
-                  fillColor = 'rgba(6, 182, 212, 0.22)';
-                  statusLabel = '1 NGƯỜI (ÍT)';
-                } else if (occupied_count === 2) {
-                  strokeColor = '#f59e0b'; // Amber
-                  fillColor = 'rgba(245, 158, 11, 0.32)';
-                  statusLabel = '2 NGƯỜI (VỪA)';
-                } else if (occupied_count >= 3 && occupied_count <= 4) {
-                  strokeColor = '#f97316'; // Orange
-                  fillColor = 'rgba(249, 115, 22, 0.42)';
-                  statusLabel = `${occupied_count} NGƯỜI (ĐÔNG)`;
-                } else if (occupied_count >= 5) {
-                  strokeColor = '#ef4444'; // Red
-                  fillColor = 'rgba(239, 68, 68, 0.55)';
-                  statusLabel = `${occupied_count} NGƯỜI (RẤT ĐÔNG)`;
+          {toolMode === 'DRAW_POLYGON' && draftPolygonPoints.length > 0 && (
+            <>
+              {draftPolygonPoints.length >= 3 && (
+                <button
+                  type="button"
+                  className="su-btn xs primary"
+                  onClick={() => finalizeDraftPolygon(draftPolygonPoints)}
+                  title="Hoàn tất đa giác đang vẽ (Enter hoặc nhấp đúp)"
+                >
+                  <Check size={13} /> Xong ({draftPolygonPoints.length})
+                </button>
+              )}
+              <button
+                type="button"
+                className="su-btn xs"
+                onClick={() =>
+                  setDraftPolygonPoints((prev) => prev.slice(0, -1))
                 }
+                title="Hoàn tác đỉnh vừa chấm (Backspace)"
+              >
+                <Undo2 size={13} />
+              </button>
+              <button
+                type="button"
+                className="su-btn xs"
+                onClick={() => {
+                  setDraftPolygonPoints([]);
+                  setToolMode('SELECT');
+                }}
+                title="Hủy vẽ (Esc)"
+              >
+                <X size={13} />
+              </button>
+            </>
+          )}
+        </div>
 
-                if (isSelected) {
-                  strokeColor = '#00f0ff';
-                }
+        <div className="su-zone-bar-group">
+          <button
+            type="button"
+            className={`su-toggle-chip ${showGridLines ? 'active' : ''}`}
+            aria-pressed={showGridLines}
+            onClick={() => setShowGridLines((prev) => !prev)}
+            title="Bật/tắt lưới căn chỉnh 3×3"
+          >
+            <Grid3X3 size={13} /> Lưới
+          </button>
 
-                return (
-                  <g key={zone.id || zoneIdx}>
-                    {/* Zone Polygon Surface (Move whole zone on drag) */}
-                    <polygon
-                      points={pointsStr}
-                      fill={fillColor}
-                      stroke={strokeColor}
-                      strokeWidth={isOccupied ? 4 : isSelected ? 3 : 2}
-                      strokeDasharray={isOccupied ? '8 4' : 'none'}
-                      filter={occupied_count >= 3 ? 'url(#glow-rose)' : 'none'}
-                      className={`cursor-pointer ${isDragging ? '' : 'hover:opacity-90'}`}
-                      onPointerDown={(e) => handleZonePointerDown(e, zoneIdx)}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        setSelectedZoneIndex(zoneIdx);
-                        setToolMode('EDIT_VERTEX');
-                      }}
+          <button
+            type="button"
+            className={`su-toggle-chip ${isSimulating ? 'active' : ''}`}
+            aria-pressed={isSimulating}
+            onClick={() => setIsSimulating((prev) => !prev)}
+            title="Mô phỏng kiểm tra hình học vùng"
+          >
+            <Bot size={13} /> {isSimulating ? 'Dừng thử' : 'Kiểm thử'}
+          </button>
+
+          <button
+            type="button"
+            disabled={isAiToggling}
+            className={`su-toggle-chip ${isCameraAiActive(activeCamera) ? 'active' : ''}`}
+            onClick={handleToggleAi}
+          >
+            {isAiToggling
+              ? 'Đang xử lý...'
+              : isCameraAiActive(activeCamera)
+              ? 'AI Bật'
+              : 'AI Tắt'}
+          </button>
+
+          {isRealCamera && (
+            <button
+              type="button"
+              className={`su-toggle-chip ${showLiveStage ? 'active' : ''}`}
+              onClick={() => {
+                setUseRefImageFallback(false);
+                setShowLiveStage((prev) => !prev);
+              }}
+            >
+              {showLiveStage ? 'Ảnh chụp' : 'Trực tiếp'}
+            </button>
+          )}
+
+          <button type="button" className="su-btn sm" onClick={handleResetZone}>
+            Khôi phục
+          </button>
+
+          <button
+            type="button"
+            className="su-btn primary sm"
+            disabled={zoneSaveState === 'Đang lưu...'}
+            onClick={handleSaveZoneConfig}
+          >
+            {zoneSaveState === 'Đang lưu...' ? 'Đang lưu...' : 'Lưu cấu hình'}
+          </button>
+        </div>
+      </section>
+
+      {/* Main Split View: Left Stage Canvas & Right Minimalist Inspector */}
+      <div className="su-zone-layout">
+        {/* Left Panel: Clean Camera Stage & 60fps Polygon/Rect Editor */}
+        <section className="panel" style={{ padding: 16 }}>
+          <div className="panelhead" style={{ marginBottom: 10 }}>
+            <div>
+              <h2>
+                {activeCamCode} · {activeCamera?.name || currentZone?.name || 'Camera'}
+              </h2>
+            </div>
+
+            <div className="flex items-center gap-2">
+              {hoverPoint && (
+                <span
+                  className="mono"
+                  style={{
+                    fontSize: 12,
+                    color: 'var(--muted)',
+                    fontVariantNumeric: 'tabular-nums',
+                  }}
+                >
+                  X: {(hoverPoint[0] * 100).toFixed(1)}% · Y:{' '}
+                  {(hoverPoint[1] * 100).toFixed(1)}%
+                </span>
+              )}
+              {aiTrackingData?.status === 'disconnected' && (
+                <span className="tag bad">Mất luồng</span>
+              )}
+            </div>
+          </div>
+
+          {/* Aspect-locked Responsive Editor Stage */}
+          <div className="editor-stage">
+            <div
+              className="editor-canvas-frame"
+              style={{
+                aspectRatio: `${stageDims.w} / ${stageDims.h}`,
+                maxWidth: `calc(540px * ${stageAspect})`,
+                userSelect: 'none',
+                WebkitUserSelect: 'none',
+                touchAction: 'none',
+              }}
+            >
+              <img
+                src={stageImageUrl}
+                alt={`Khung hình camera ${activeCamCode}`}
+                draggable={false}
+                style={{ userSelect: 'none', pointerEvents: 'none' }}
+                onLoad={(e) => {
+                  const iw = e.currentTarget.naturalWidth;
+                  const ih = e.currentTarget.naturalHeight;
+                  if (iw > 0 && ih > 0) {
+                    setStageDims({ w: iw, h: ih });
+                  }
+                }}
+                onError={() => setUseRefImageFallback(true)}
+              />
+
+              <svg
+                ref={svgRef}
+                viewBox={`0 0 ${viewW} ${viewH}`}
+                preserveAspectRatio="xMidYMid meet"
+                onClick={handleSvgClick}
+                onDoubleClick={handleSvgDoubleClick}
+                onPointerDown={handleSvgPointerDown}
+                onPointerMove={handleSvgPointerMove}
+                onPointerLeave={handleSvgPointerLeave}
+                style={{
+                  userSelect: 'none',
+                  touchAction: 'none',
+                  cursor:
+                    toolMode === 'DRAW_POLYGON' || toolMode === 'DRAW_RECT'
+                      ? 'crosshair'
+                      : isDragging
+                      ? 'grabbing'
+                      : 'default',
+                }}
+              >
+                {/* Optional 3x3 Rule-of-Thirds & Center Alignment Grid */}
+                {showGridLines && (
+                  <g style={{ pointerEvents: 'none' }}>
+                    <line
+                      x1={viewW / 3}
+                      y1={0}
+                      x2={viewW / 3}
+                      y2={viewH}
+                      stroke="rgba(255, 255, 255, 0.28)"
+                      strokeWidth="1"
+                      strokeDasharray="6 6"
                     />
-
-                    {/* Zone Center Status Badge */}
-                    <g transform={`translate(${center[0] * 1000}, ${center[1] * 1000})`} className="pointer-events-none">
-                      <rect
-                        x="-75"
-                        y="-18"
-                        width="150"
-                        height="36"
-                        rx="18"
-                        fill="#0A0E17"
-                        stroke={strokeColor}
-                        strokeWidth="2"
-                        className="shadow-lg"
-                      />
-                      <circle
-                        cx="-52"
-                        cy="0"
-                        r="5"
-                        fill={strokeColor}
-                        className={isOccupied ? 'animate-pulse' : ''}
-                      />
-                      <text
-                        x="-38"
-                        y="4"
-                        fill={strokeColor}
-                        fontSize="12"
-                        fontFamily="monospace"
-                        fontWeight="bold"
-                      >
-                        {statusLabel}
-                      </text>
-                    </g>
-
-                    {/* Zone Name Label Above */}
-                    <text
-                      x={center[0] * 1000}
-                      y={center[1] * 1000 - 24}
-                      textAnchor="middle"
-                      fill="#FFFFFF"
-                      fontSize="14"
-                      fontWeight="bold"
-                      stroke="#000000"
-                      strokeWidth="3"
-                      paintOrder="stroke"
-                      className="pointer-events-none select-none"
-                    >
-                      {zone.name}
-                    </text>
-
-                    {/* Draggable Vertex Handles (shown strictly on the selected zone) */}
-                    {isSelected &&
-                      zone.points.map((pt, vIdx) => {
-                        const isThisVertexDragging =
-                          isDragging &&
-                          dragRef.current?.type === 'VERTEX' &&
-                          dragRef.current.zoneIdx === zoneIdx &&
-                          dragRef.current.vertexIdx === vIdx;
-
-                        return (
-                          <g
-                            key={`vertex-${zoneIdx}-${vIdx}`}
-                            className="cursor-grab active:cursor-grabbing"
-                          >
-                            {/* Large invisible hit circle (r=22) so clicks never miss */}
-                            <circle
-                              cx={pt[0] * 1000}
-                              cy={pt[1] * 1000}
-                              r="22"
-                              fill="transparent"
-                              onPointerDown={(e) => handleVertexPointerDown(e, zoneIdx, vIdx)}
-                            />
-                            {/* Visible vertex handle */}
-                            <circle
-                              cx={pt[0] * 1000}
-                              cy={pt[1] * 1000}
-                              r={isThisVertexDragging ? '11' : '8'}
-                              fill={isThisVertexDragging ? '#00f0ff' : strokeColor}
-                              stroke="#FFFFFF"
-                              strokeWidth={isThisVertexDragging ? '3' : '2.5'}
-                              className="pointer-events-none"
-                              filter={isThisVertexDragging ? 'url(#glow-cyan)' : 'none'}
-                            />
-                            {/* Corner index badge */}
-                            <text
-                              x={pt[0] * 1000}
-                              y={pt[1] * 1000 - 13}
-                              textAnchor="middle"
-                              fill="#00f0ff"
-                              fontSize="10"
-                              fontFamily="monospace"
-                              fontWeight="bold"
-                              stroke="#000000"
-                              strokeWidth="2.5"
-                              paintOrder="stroke"
-                              className="pointer-events-none select-none"
-                            >
-                              {vIdx + 1}
-                            </text>
-                          </g>
-                        );
-                      })}
-
-                    {/* Interactive Midpoint Handles '+' (Click to insert extra corner / vertex) */}
-                    {/* CRITICAL: Shown only on selected zone and hidden completely while dragging */}
-                    {!isDragging && isSelected &&
-                      zone.points.map((pt, vIdx) => {
-                        const nextPt = zone.points[(vIdx + 1) % zone.points.length];
-                        const midX = (pt[0] + nextPt[0]) / 2;
-                        const midY = (pt[1] + nextPt[1]) / 2;
-                        return (
-                          <g
-                            key={`midpoint-${zoneIdx}-${vIdx}`}
-                            className="cursor-pointer group"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              handleInsertVertex(zoneIdx, vIdx, [midX, midY]);
-                            }}
-                          >
-                            {/* Generous hit area for clicking '+' */}
-                            <circle
-                              cx={midX * 1000}
-                              cy={midY * 1000}
-                              r="16"
-                              fill="transparent"
-                            />
-                            <circle
-                              cx={midX * 1000}
-                              cy={midY * 1000}
-                              r="8"
-                              fill="#090D14"
-                              stroke="#00f0ff"
-                              strokeWidth="2"
-                              className="group-hover:scale-125 transition-transform"
-                            />
-                            <text
-                              x={midX * 1000}
-                              y={midY * 1000 + 3.5}
-                              textAnchor="middle"
-                              fill="#00f0ff"
-                              fontSize="11"
-                              fontFamily="monospace"
-                              fontWeight="bold"
-                              className="pointer-events-none select-none"
-                            >
-                              +
-                            </text>
-                          </g>
-                        );
-                      })}
+                    <line
+                      x1={(viewW * 2) / 3}
+                      y1={0}
+                      x2={(viewW * 2) / 3}
+                      y2={viewH}
+                      stroke="rgba(255, 255, 255, 0.28)"
+                      strokeWidth="1"
+                      strokeDasharray="6 6"
+                    />
+                    <line
+                      x1={0}
+                      y1={viewH / 3}
+                      x2={viewW}
+                      y2={viewH / 3}
+                      stroke="rgba(255, 255, 255, 0.28)"
+                      strokeWidth="1"
+                      strokeDasharray="6 6"
+                    />
+                    <line
+                      x1={0}
+                      y1={(viewH * 2) / 3}
+                      x2={viewW}
+                      y2={(viewH * 2) / 3}
+                      stroke="rgba(255, 255, 255, 0.28)"
+                      strokeWidth="1"
+                      strokeDasharray="6 6"
+                    />
                   </g>
-                );
-              })}
+                )}
 
-              {/* 2. Render Draft Polygon during drawing */}
-              {draftPolygonPoints.length > 0 && (
-                <g>
-                  {draftPolygonPoints.map((pt, i) => (
-                    <circle
-                      key={`draft-pt-${i}`}
-                      cx={pt[0] * 1000}
-                      cy={pt[1] * 1000}
-                      r="6"
-                      fill="#00f0ff"
-                      stroke="#fff"
-                      strokeWidth="2"
-                    />
-                  ))}
-                  {draftPolygonPoints.length >= 2 && (
-                    <polyline
-                      points={draftPolygonPoints.map((p) => `${p[0] * 1000},${p[1] * 1000}`).join(' ')}
-                      fill="none"
-                      stroke="#00f0ff"
-                      strokeWidth="2.5"
-                      strokeDasharray="6 4"
-                    />
+                {/* Subtle Crosshair Guide while in Drawing Tools */}
+                {(toolMode === 'DRAW_POLYGON' || toolMode === 'DRAW_RECT') &&
+                  hoverPoint && (
+                    <g style={{ pointerEvents: 'none' }}>
+                      <line
+                        x1={hoverPoint[0] * viewW}
+                        y1={0}
+                        x2={hoverPoint[0] * viewW}
+                        y2={viewH}
+                        stroke="rgba(255, 255, 255, 0.42)"
+                        strokeWidth="1"
+                        strokeDasharray="3 5"
+                      />
+                      <line
+                        x1={0}
+                        y1={hoverPoint[1] * viewH}
+                        x2={viewW}
+                        y2={hoverPoint[1] * viewH}
+                        stroke="rgba(255, 255, 255, 0.42)"
+                        strokeWidth="1"
+                        strokeDasharray="3 5"
+                      />
+                    </g>
                   )}
+
+                {/* Pass 1A: Render All Zone Polygons */}
+                <g
+                  data-layer="zone-polygons"
+                  style={{ pointerEvents: isDrawingTool ? 'none' : 'auto' }}
+                >
+                  {zoneOccupancyStates.map((os, zIdx) => {
+                    const { zone, status } = os;
+                    if (!zone.points || zone.points.length < 3) return null;
+
+                    const isSelected = zIdx === selectedZoneIndex;
+                    const isOccupied = status === 'OCCUPIED';
+                    const zColor = sanitizeZoneColor(zone.color);
+
+                    const ptsStr = zone.points
+                      .map(
+                        (p) =>
+                          `${(p[0] * viewW).toFixed(1)},${(p[1] * viewH).toFixed(1)}`,
+                      )
+                      .join(' ');
+
+                    return (
+                      <polygon
+                        key={`poly-${zone.id || zone._id || zIdx}`}
+                        points={ptsStr}
+                        fill={
+                          isOccupied
+                            ? 'rgba(220, 38, 38, 0.26)'
+                            : hexToRgba(zColor, isSelected ? 0.25 : 0.14)
+                        }
+                        stroke={isOccupied ? '#ef4444' : zColor}
+                        strokeWidth={isSelected ? '3' : '2'}
+                        strokeLinejoin="round"
+                        onPointerDown={(e) => handleZonePointerDown(e, zIdx)}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setSelectedZoneIndex(zIdx);
+                        }}
+                        style={{ cursor: isDragging ? 'grabbing' : 'move' }}
+                      />
+                    );
+                  })}
                 </g>
-              )}
 
-              {/* Draft Rectangle Preview while drawing */}
-              {toolMode === 'DRAW_RECT' && isDrawingRect && rectStartPoint && rectCurrentPoint && (
-                <rect
-                  x={Math.min(rectStartPoint[0], rectCurrentPoint[0]) * 1000}
-                  y={Math.min(rectStartPoint[1], rectCurrentPoint[1]) * 1000}
-                  width={Math.abs(rectCurrentPoint[0] - rectStartPoint[0]) * 1000}
-                  height={Math.abs(rectCurrentPoint[1] - rectStartPoint[1]) * 1000}
-                  fill="rgba(0, 240, 255, 0.15)"
-                  stroke="#00f0ff"
-                  strokeWidth="2.5"
-                  strokeDasharray="6 4"
-                />
-              )}
+                {/* Pass 1B: Compact Non-Intrusive Zone Info Pills (hidden during drawing & dragging) */}
+                {!hideZoneLabels && (
+                  <g data-layer="zone-labels" style={{ pointerEvents: 'none' }}>
+                    {zoneOccupancyStates.map((os, zIdx) => {
+                      const { zone, status, occupied_count } = os;
+                      if (!zone.points || zone.points.length < 3) return null;
 
-              {/* 3. Render AI Person Bounding Boxes (Real-Time detections from YOLOv8) */}
-              {aiTrackingData &&
-                aiTrackingData.tracks &&
-                aiTrackingData.tracks.map((track) => {
-                  const [x1, y1, x2, y2] = track.bbox;
-                  const fw = aiTrackingData.frame_width || 640;
-                  const fh = aiTrackingData.frame_height || 352;
+                      const isSelected = zIdx === selectedZoneIndex;
+                      const isOccupied = status === 'OCCUPIED';
+                      const zCap = zone.zone_capacity ?? DEFAULT_ZONE_CAPACITY;
+                      const zColor = sanitizeZoneColor(zone.color);
+                      const displayName = truncateZoneLabel(zone.name, 20);
+                      const countText = `${occupied_count}/${zCap}`;
+                      const pillW = estimateCompactPillWidth(
+                        displayName,
+                        countText,
+                      );
+                      const { x: pillX, y: pillY } = computeZonePillAnchor(
+                        zone.points,
+                        viewW,
+                        viewH,
+                        pillW,
+                        COMPACT_PILL_HEIGHT,
+                      );
 
-                  // Scale to SVG 1000x1000 space
-                  const sx = (x1 / fw) * 1000;
-                  const sy = (y1 / fh) * 1000;
-                  const sw = ((x2 - x1) / fw) * 1000;
-                  const sh = ((y2 - y1) / fh) * 1000;
+                      return (
+                        <g
+                          key={`label-${zone.id || zone._id || zIdx}`}
+                          style={{ pointerEvents: 'none' }}
+                        >
+                          <rect
+                            x={pillX}
+                            y={pillY}
+                            width={pillW}
+                            height={COMPACT_PILL_HEIGHT}
+                            rx="12"
+                            fill="rgba(19, 32, 38, 0.80)"
+                            stroke={
+                              isSelected
+                                ? hexToRgba(zColor, 0.9)
+                                : 'rgba(255, 255, 255, 0.16)'
+                            }
+                            strokeWidth={isSelected ? '1.35' : '1'}
+                          />
+                          <circle
+                            cx={pillX + 12}
+                            cy={pillY + COMPACT_PILL_HEIGHT / 2}
+                            r="4"
+                            fill={isOccupied ? '#ef4444' : zColor}
+                            stroke="rgba(255, 255, 255, 0.72)"
+                            strokeWidth="0.85"
+                          />
+                          <text
+                            x={pillX + 22}
+                            y={pillY + 16}
+                            fill="#ffffff"
+                            fontSize="11.5"
+                            fontFamily="Plus Jakarta Sans, Segoe UI, sans-serif"
+                            fontWeight="600"
+                          >
+                            {displayName}
+                            <tspan
+                              fill={
+                                isOccupied
+                                  ? '#fca5a5'
+                                  : 'rgba(226, 232, 240, 0.84)'
+                              }
+                              fontWeight="500"
+                            >
+                              {' '}
+                              · {countText}
+                            </tspan>
+                          </text>
+                        </g>
+                      );
+                    })}
+                  </g>
+                )}
 
-                  // Foot point
-                  const footX = sx + sw / 2;
-                  const footY = sy + sh;
+                {/* AI Person Bounding Boxes mapped cleanly from original frame coords */}
+                {aiTrackingData?.tracks?.map((track) => {
+                  const fw = aiTrackingData.frame_width || stageDims.w;
+                  const fh = aiTrackingData.frame_height || stageDims.h;
+                  const rect = bboxToViewBoxRect(
+                    track.bbox,
+                    fw,
+                    fh,
+                    viewW,
+                    viewH,
+                  );
+                  const pid = track.person_id || track.id;
 
                   return (
                     <g
-                      key={track.id}
-                      className="transition-all duration-200 cursor-pointer group"
+                      key={pid}
+                      style={{
+                        cursor: isDrawingTool ? 'crosshair' : 'pointer',
+                        pointerEvents:
+                          isDrawingTool || isDragging ? 'none' : 'auto',
+                      }}
                       onClick={(e) => {
                         e.stopPropagation();
-                        handleOpenPersonDossier(track.id);
+                        handleOpenPersonDossier(pid);
                       }}
                     >
-                      {/* Bounding Box Corner Brackets */}
                       <rect
-                        x={sx}
-                        y={sy}
-                        width={sw}
-                        height={sh}
-                        fill="rgba(0, 240, 255, 0.12)"
-                        stroke="#00f0ff"
+                        x={rect.x}
+                        y={rect.y}
+                        width={rect.width}
+                        height={rect.height}
+                        fill="rgba(13, 116, 128, 0.18)"
+                        stroke="#0e8ac8"
                         strokeWidth="2.5"
                         rx="4"
                       />
-
-                      {/* Top Label Tag */}
                       <rect
-                        x={sx}
-                        y={Math.max(0, sy - 24)}
-                        width={Math.max(130, sw)}
-                        height="22"
-                        fill="#00f0ff"
-                        rx="3"
+                        x={rect.x}
+                        y={Math.max(0, rect.y - 22)}
+                        width={Math.max(120, rect.width)}
+                        height="20"
+                        fill="#132026"
+                        rx="4"
                       />
                       <text
-                        x={sx + 6}
-                        y={Math.max(15, sy - 8)}
-                        fill="#05070A"
-                        fontSize="12"
-                        fontFamily="monospace"
-                        fontWeight="bold"
+                        x={rect.x + 6}
+                        y={Math.max(14, rect.y - 8)}
+                        fill="#ffffff"
+                        fontSize="11"
+                        fontFamily="Plus Jakarta Sans, Segoe UI, sans-serif"
+                        fontWeight="600"
                       >
-                        👤 {track.id} (Xem hồ sơ)
+                        {pid}
+                        {track.confidence
+                          ? ` · ${Math.round(track.confidence)}%`
+                          : ''}
                       </text>
-
-                      {/* Foot Ground Position Target Indicator */}
-                      <ellipse
-                        cx={footX}
-                        cy={footY}
-                        rx="12"
-                        ry="5"
-                        fill="rgba(0, 240, 255, 0.4)"
-                        stroke="#00f0ff"
-                        strokeWidth="1.5"
-                      />
-                      <circle cx={footX} cy={footY} r="3" fill="#fff" />
                     </g>
                   );
                 })}
 
-              {/* Customer Trajectory Path Vectors (Vệt hành trình khách di chuyển) */}
-              {showTrajectories &&
-                Object.entries(trajectories).map(([id, path]) => {
-                  if (path.length < 2) return null;
-                  const ptsStr = path.map((p) => `${p.x},${p.y}`).join(' ');
-                  const color = id === 'PERSON-001' ? '#00f0ff' : '#a855f7';
-                  return (
-                    <g key={`traj-trail-${id}`}>
+                {/* Pass 2 (TOP LAYER): All Midpoint '+' Handles & Draggable Corner Vertices */}
+                {isSelectMode && (
+                  <g data-layer="zone-handles">
+                    {/* Midpoint '+' Split-and-Drag Handles for Selected Zone */}
+                    {!isDragging &&
+                      zoneOccupancyStates.map((os, zIdx) => {
+                        const { zone } = os;
+                        if (
+                          zIdx !== selectedZoneIndex ||
+                          !zone.points ||
+                          zone.points.length < 3
+                        ) {
+                          return null;
+                        }
+                        const zColor = sanitizeZoneColor(zone.color);
+
+                        return zone.points.map((pt, vIdx) => {
+                          const nextPt =
+                            zone.points[(vIdx + 1) % zone.points.length];
+                          const edgeLenPx = Math.hypot(
+                            (nextPt[0] - pt[0]) * viewW,
+                            (nextPt[1] - pt[1]) * viewH,
+                          );
+                          if (edgeLenPx < 48) return null;
+
+                          const midX =
+                            Math.round(((pt[0] + nextPt[0]) / 2) * 10000) /
+                            10000;
+                          const midY =
+                            Math.round(((pt[1] + nextPt[1]) / 2) * 10000) /
+                            10000;
+                          const mcx = midX * viewW;
+                          const mcy = midY * viewH;
+
+                          return (
+                            <g
+                              key={`mid-${zIdx}-${vIdx}`}
+                              style={{ cursor: 'copy' }}
+                              onPointerDown={(e) =>
+                                handleMidpointPointerDown(e, zIdx, vIdx, [
+                                  midX,
+                                  midY,
+                                ])
+                              }
+                            >
+                              <circle
+                                cx={mcx}
+                                cy={mcy}
+                                r="13"
+                                fill="transparent"
+                              />
+                              <circle
+                                cx={mcx}
+                                cy={mcy}
+                                r="7.5"
+                                fill="rgba(255, 255, 255, 0.96)"
+                                stroke={zColor}
+                                strokeWidth="1.75"
+                              />
+                              <text
+                                x={mcx}
+                                y={mcy + 3.6}
+                                textAnchor="middle"
+                                fill={zColor}
+                                fontSize="11"
+                                fontWeight="700"
+                                style={{ pointerEvents: 'none' }}
+                              >
+                                +
+                              </text>
+                            </g>
+                          );
+                        });
+                      })}
+
+                    {/* Draggable Corner Vertices (unselected zones first, selected zone topmost) */}
+                    {zoneOccupancyStates
+                      .map((os, zIdx) => ({ os, zIdx }))
+                      .sort((a, b) =>
+                        a.zIdx === selectedZoneIndex
+                          ? 1
+                          : b.zIdx === selectedZoneIndex
+                          ? -1
+                          : a.zIdx - b.zIdx,
+                      )
+                      .map(({ os, zIdx }) => {
+                        const { zone } = os;
+                        if (!zone.points || zone.points.length < 3) return null;
+
+                        const isSelected = zIdx === selectedZoneIndex;
+                        const zColor = sanitizeZoneColor(zone.color);
+
+                        return zone.points.map((pt, vIdx) => {
+                          const cx = pt[0] * viewW;
+                          const cy = pt[1] * viewH;
+                          const isBeingDragged =
+                            activeDragVertex?.zoneIdx === zIdx &&
+                            activeDragVertex?.vertexIdx === vIdx;
+
+                          return (
+                            <g key={`v-${zIdx}-${vIdx}`}>
+                              {isSelected && (
+                                <circle
+                                  cx={cx}
+                                  cy={cy}
+                                  r={isBeingDragged ? '13' : '10'}
+                                  fill={hexToRgba(
+                                    zColor,
+                                    isBeingDragged ? 0.32 : 0.18,
+                                  )}
+                                  style={{ pointerEvents: 'none' }}
+                                />
+                              )}
+                              <circle
+                                cx={cx}
+                                cy={cy}
+                                r="16"
+                                fill="transparent"
+                                style={{
+                                  cursor: isBeingDragged ? 'grabbing' : 'grab',
+                                }}
+                                onPointerDown={(e) =>
+                                  handleVertexPointerDown(e, zIdx, vIdx)
+                                }
+                                onDoubleClick={(e) => {
+                                  e.stopPropagation();
+                                  e.preventDefault();
+                                  handleRemoveSpecificVertex(zIdx, vIdx);
+                                }}
+                              />
+                              <circle
+                                cx={cx}
+                                cy={cy}
+                                r={
+                                  isBeingDragged ? '7' : isSelected ? '6' : '4.5'
+                                }
+                                fill="#ffffff"
+                                stroke={zColor}
+                                strokeWidth={isSelected ? '2.5' : '2'}
+                                style={{ pointerEvents: 'none' }}
+                              />
+                            </g>
+                          );
+                        });
+                      })}
+                  </g>
+                )}
+
+                {/* Live Smooth Polygon Draft with Rubber-Band & Snap-to-Close Halo */}
+                {toolMode === 'DRAW_POLYGON' && draftPolygonPoints.length > 0 && (
+                  <g style={{ pointerEvents: 'none' }}>
+                    {/* Live translucent polygon area preview before clicking */}
+                    {draftPolygonPoints.length >= 2 && effectiveDraftCursor && (
+                      <polygon
+                        points={[...draftPolygonPoints, effectiveDraftCursor]
+                          .map((p) => `${p[0] * viewW},${p[1] * viewH}`)
+                          .join(' ')}
+                        fill="rgba(13, 116, 128, 0.18)"
+                        stroke="none"
+                      />
+                    )}
+
+                    {/* Confirmed draft segments */}
+                    {draftPolygonPoints.length >= 2 && (
                       <polyline
-                        points={ptsStr}
+                        points={draftPolygonPoints
+                          .map((p) => `${p[0] * viewW},${p[1] * viewH}`)
+                          .join(' ')}
                         fill="none"
-                        stroke={color}
-                        strokeWidth="3"
-                        strokeDasharray="6 3"
-                        filter="url(#glow-cyan)"
+                        stroke="#0d7480"
+                        strokeWidth="2.75"
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
                       />
-                      {path.map((node, i) => (
+                    )}
+
+                    {/* Live rubber-band line from last vertex to cursor */}
+                    {effectiveDraftCursor && (
+                      <line
+                        x1={
+                          draftPolygonPoints[draftPolygonPoints.length - 1][0] *
+                          viewW
+                        }
+                        y1={
+                          draftPolygonPoints[draftPolygonPoints.length - 1][1] *
+                          viewH
+                        }
+                        x2={effectiveDraftCursor[0] * viewW}
+                        y2={effectiveDraftCursor[1] * viewH}
+                        stroke={isSnappingFirstVertex ? '#156245' : '#0e8ac8'}
+                        strokeWidth="2.25"
+                        strokeDasharray="6 5"
+                      />
+                    )}
+
+                    {/* Magnetic green snap halo on first vertex when ready to close */}
+                    {isSnappingFirstVertex && draftPolygonPoints.length >= 3 && (
+                      <g>
                         <circle
-                          key={`traj-dot-${id}-${i}`}
-                          cx={node.x}
-                          cy={node.y}
-                          r={i === path.length - 1 ? 6 : 3}
-                          fill={i === path.length - 1 ? '#FFFFFF' : color}
-                          stroke={color}
-                          strokeWidth="1.5"
-                          className={i === path.length - 1 ? 'animate-ping' : ''}
+                          cx={draftPolygonPoints[0][0] * viewW}
+                          cy={draftPolygonPoints[0][1] * viewH}
+                          r="16"
+                          fill="rgba(21, 98, 69, 0.24)"
+                          stroke="#156245"
+                          strokeWidth="2"
                         />
-                      ))}
-                    </g>
-                  );
-                })}
-            </svg>
+                        <rect
+                          x={Math.min(
+                            viewW - 172,
+                            Math.max(12, draftPolygonPoints[0][0] * viewW + 14),
+                          )}
+                          y={Math.max(12, draftPolygonPoints[0][1] * viewH - 32)}
+                          width="156"
+                          height="24"
+                          rx="6"
+                          fill="rgba(19, 32, 38, 0.92)"
+                        />
+                        <text
+                          x={
+                            Math.min(
+                              viewW - 172,
+                              Math.max(
+                                12,
+                                draftPolygonPoints[0][0] * viewW + 14,
+                              ),
+                            ) + 78
+                          }
+                          y={
+                            Math.max(12, draftPolygonPoints[0][1] * viewH - 32) +
+                            16
+                          }
+                          textAnchor="middle"
+                          fill="#ffffff"
+                          fontSize="11"
+                          fontWeight="600"
+                        >
+                          Nhấp để khép vùng ({draftPolygonPoints.length} góc)
+                        </text>
+                      </g>
+                    )}
 
-            {/* Bottom HUD Overlay Info */}
-            <div className="absolute bottom-3 left-3 right-3 flex items-center justify-between pointer-events-none text-xs">
-              <div className="flex items-center gap-2 bg-black/75 backdrop-blur-md px-3 py-1.5 rounded-lg border border-white/10 text-white font-mono">
-                <span className="w-2 h-2 rounded-full bg-cyan-400 animate-pulse" />
-                <span>AI MODEL: YOLOv8m + ByteTrack</span>
-                <span className="text-slate-500">|</span>
-                <span>{aiTrackingData?.count || 0} Người phát hiện</span>
-              </div>
+                    {/* Placed vertices */}
+                    {draftPolygonPoints.map((pt, i) => {
+                      const isFirst = i === 0;
+                      return (
+                        <circle
+                          key={`draft-${i}`}
+                          cx={pt[0] * viewW}
+                          cy={pt[1] * viewH}
+                          r={isFirst ? '7' : '5.5'}
+                          fill={
+                            isFirst && draftPolygonPoints.length >= 3
+                              ? '#156245'
+                              : '#0d7480'
+                          }
+                          stroke="#ffffff"
+                          strokeWidth="2.25"
+                        />
+                      );
+                    })}
+                  </g>
+                )}
 
-              {/* Thermal Density Legend */}
-              <div className="bg-black/85 backdrop-blur-md px-3 py-1.5 rounded-lg border border-white/10 text-[10px] font-mono flex items-center gap-2.5 text-slate-300">
-                <span className="text-slate-400 font-semibold uppercase text-[9px]">Phổ Nhiệt:</span>
-                <span className="text-emerald-400 font-semibold">● Trống</span>
-                <span className="text-cyan-400 font-semibold">● 1 khách</span>
-                <span className="text-amber-400 font-semibold">● 2 khách</span>
-                <span className="text-orange-400 font-semibold">● 3-4 khách</span>
-                <span className="text-rose-400 font-bold animate-pulse">● 5+ khách (Hotspot)</span>
-              </div>
+                {/* Live Smooth Rectangle Draft with Dimension Readout */}
+                {toolMode === 'DRAW_RECT' &&
+                  isDrawingRect &&
+                  rectStartPoint &&
+                  rectCurrentPoint && (() => {
+                    const rx =
+                      Math.min(rectStartPoint[0], rectCurrentPoint[0]) * viewW;
+                    const ry =
+                      Math.min(rectStartPoint[1], rectCurrentPoint[1]) * viewH;
+                    const rw =
+                      Math.abs(rectCurrentPoint[0] - rectStartPoint[0]) * viewW;
+                    const rh =
+                      Math.abs(rectCurrentPoint[1] - rectStartPoint[1]) * viewH;
+                    const pctW = (
+                      Math.abs(rectCurrentPoint[0] - rectStartPoint[0]) * 100
+                    ).toFixed(1);
+                    const pctH = (
+                      Math.abs(rectCurrentPoint[1] - rectStartPoint[1]) * 100
+                    ).toFixed(1);
+
+                    return (
+                      <g style={{ pointerEvents: 'none' }}>
+                        <rect
+                          x={rx}
+                          y={ry}
+                          width={rw}
+                          height={rh}
+                          fill="rgba(13, 116, 128, 0.22)"
+                          stroke="#0d7480"
+                          strokeWidth="2.5"
+                          strokeDasharray="7 5"
+                          rx="3"
+                        />
+                        <rect
+                          x={Math.min(viewW - 134, Math.max(8, rx + rw / 2 - 64))}
+                          y={Math.max(10, ry - 28)}
+                          width="128"
+                          height="22"
+                          rx="6"
+                          fill="rgba(19, 32, 38, 0.9)"
+                        />
+                        <text
+                          x={
+                            Math.min(
+                              viewW - 134,
+                              Math.max(8, rx + rw / 2 - 64),
+                            ) + 64
+                          }
+                          y={Math.max(10, ry - 28) + 15}
+                          textAnchor="middle"
+                          fill="#ffffff"
+                          fontSize="11"
+                          fontWeight="600"
+                        >
+                          {pctW}% × {pctH}%
+                        </text>
+                      </g>
+                    );
+                  })()}
+              </svg>
             </div>
           </div>
 
-          {/* Drawing Tool Palette */}
-          <div className="card-panel flex flex-wrap items-center justify-between gap-3 py-3 px-4">
-            <div className="flex items-center gap-2">
-              <span className="text-xs text-[var(--color-secondary)] uppercase font-mono mr-1">
-                Công cụ:
-              </span>
+          <div
+            style={{
+              marginTop: 10,
+              fontSize: 12.5,
+              color: 'var(--muted)',
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: 8,
+              flexWrap: 'wrap',
+            }}
+          >
+            <span>
+              {toolMode === 'DRAW_POLYGON'
+                ? `Đang vẽ (${draftPolygonPoints.length} đỉnh) · Nhấp điểm đầu, nhấp đúp hoặc Enter để khép · Esc hủy`
+                : toolMode === 'DRAW_RECT'
+                ? 'Nhấn giữ và kéo trên khung hình để tạo khung chữ nhật · Esc hủy'
+                : 'Kéo góc để chỉnh · Kéo dấu + để tách cạnh · Nhấp đúp góc để xóa'}
+            </span>
+          </div>
+        </section>
 
-              <button
-                type="button"
-                onClick={() => {
-                  setToolMode('SELECT');
-                  setDraftPolygonPoints([]);
-                }}
-                className={`btn btn-sm ${toolMode === 'SELECT' ? 'btn-primary' : 'btn-secondary'}`}
-              >
-                <Eye size={14} /> Chọn vùng
-              </button>
-
-              <button
-                type="button"
-                onClick={() => {
-                  setToolMode('DRAW_POLYGON');
-                  setDraftPolygonPoints([]);
-                  setSelectedZoneIndex(null);
-                }}
-                className={`btn btn-sm ${toolMode === 'DRAW_POLYGON' ? 'btn-primary' : 'btn-secondary'
-                  }`}
-              >
-                <Plus size={14} /> Vẽ đa giác (Polygon)
-              </button>
-
-              <button
-                type="button"
-                onClick={() => {
-                  setToolMode('DRAW_RECT');
-                  setDraftPolygonPoints([]);
-                  setSelectedZoneIndex(null);
-                }}
-                className={`btn btn-sm ${toolMode === 'DRAW_RECT' ? 'btn-primary' : 'btn-secondary'}`}
-              >
-                <Square size={14} /> Kéo hình chữ nhật
-              </button>
-
-              {/* Tool to add or remove vertex from selected zone */}
-              {selectedZoneIndex !== null && zones[selectedZoneIndex] && (
-                <div className="flex items-center gap-1.5 bg-black/40 px-2 py-1 rounded-lg border border-cyan-500/30">
-                  <span className="text-[11px] font-mono text-cyan-400 font-semibold">
-                    {zones[selectedZoneIndex].points.length === 3
-                      ? 'Tam giác'
-                      : zones[selectedZoneIndex].points.length === 4
-                        ? 'Tứ giác (Hình chữ nhật)'
-                        : zones[selectedZoneIndex].points.length === 5
-                          ? 'Ngũ giác (5 góc)'
-                          : zones[selectedZoneIndex].points.length === 6
-                            ? 'Lục giác (6 góc)'
-                            : `${zones[selectedZoneIndex].points.length} góc`}
-                  </span>
-
-                  <button
-                    type="button"
-                    onClick={() => handleAddVertexToSelectedZone(selectedZoneIndex)}
-                    className="btn btn-sm btn-primary text-xs py-1 px-2 flex items-center gap-1"
-                    title="Thêm 1 góc (đỉnh) mới vào vùng đang chọn để tạo ngũ giác, lục giác, v.v."
-                  >
-                    <Plus size={12} /> Thêm góc
-                  </button>
-
-                  {zones[selectedZoneIndex].points.length > 3 && (
-                    <button
-                      type="button"
-                      onClick={() => handleDeleteVertexFromSelectedZone(selectedZoneIndex)}
-                      className="btn btn-sm btn-danger text-xs py-1 px-2"
-                      title="Bớt 1 góc khỏi vùng"
-                    >
-                      Bớt góc
-                    </button>
-                  )}
-                </div>
+        {/* Right Panel: Streamlined Per-Zone Attributes Inspector */}
+        <section className="panel inspector" style={{ padding: 18 }}>
+          <div className="panelhead" style={{ marginBottom: 12 }}>
+            <h2>Thuộc tính vùng</h2>
+            <div className="flex items-center gap-1.5">
+              {zones.length > 0 && (
+                <span className="tag good">
+                  {selectedZoneIndex + 1}/{zones.length}
+                </span>
               )}
-
-              {/* Trajectory Trail toggle */}
-              <button
-                type="button"
-                onClick={() => setShowTrajectories(!showTrajectories)}
-                className={`btn btn-sm flex items-center gap-1.5 ${showTrajectories ? 'btn-primary' : 'btn-secondary text-slate-400'
-                  }`}
-                title="Bật/Tắt đường vệt hành trình di chuyển của khách hàng"
+              <span
+                className={`tag ${zoneSaveState === 'Đã lưu' ? 'good' : 'warn'}`}
+                id="zone-state"
               >
-                <Footprints size={14} />
-                <span>{showTrajectories ? 'Vệt Hành Trình: BẬT' : 'Vệt Hành Trình: TẮT'}</span>
-              </button>
-            </div>
-
-            {/* Quick Template Presets */}
-            <div className="flex items-center gap-2">
-              <span className="text-xs text-[var(--color-secondary)] uppercase font-mono mr-1 flex items-center gap-1">
-                <Sparkles size={12} className="text-amber-400" /> Vùng mẫu:
+                {zoneSaveState}
               </span>
-              {ZONE_PRESETS.map((preset) => (
+            </div>
+          </div>
+
+          {zones.length > 1 && (
+            <div className="su-zone-chip-row" style={{ marginBottom: 12 }}>
+              {zones.map((z, idx) => (
                 <button
-                  key={preset.name}
+                  key={z.id || z._id || idx}
                   type="button"
-                  onClick={() => handleApplyPreset(preset)}
-                  className="btn btn-secondary btn-sm text-xs py-1 px-2.5 hover:border-cyan-400/50"
-                  title={`Thêm mẫu ${preset.name}`}
+                  className={`su-zone-chip ${idx === selectedZoneIndex ? 'active' : ''}`}
+                  onClick={() => {
+                    setSelectedZoneIndex(idx);
+                    if (toolMode === 'DRAW_POLYGON' || toolMode === 'DRAW_RECT') {
+                      setDraftPolygonPoints([]);
+                      setToolMode('SELECT');
+                    }
+                  }}
                 >
-                  + {preset.name}
+                  <i
+                    className="su-zone-dot"
+                    style={{ background: sanitizeZoneColor(z.color) }}
+                  />
+                  <span>{z.name}</span>
                 </button>
               ))}
             </div>
-          </div>
-        </div>
+          )}
 
-        {/* Right Column: Zone Occupancy HUD & Real-Time Status Cards (4 cols) */}
-        <div className="lg:col-span-4 flex flex-col gap-4">
-          {/* Card: Danh sách Khu vực & Hồ sơ Người trong ngày */}
-          <div className="card-panel p-4 flex flex-col gap-3">
-            {/* Header Tab Switcher */}
-            <div className="flex items-center justify-between border-b border-[var(--color-border)] pb-2.5">
-              <div className="flex items-center gap-1.5 p-1 rounded-lg bg-[var(--color-neutral)] border border-[var(--color-border)]">
-                <button
-                  type="button"
-                  onClick={() => setSidebarTab('ZONES')}
-                  className={`flex items-center gap-1.5 px-2.5 py-1 rounded text-xs font-semibold transition-all ${sidebarTab === 'ZONES'
-                    ? 'bg-cyan-500 text-black shadow-md'
-                    : 'text-slate-400 hover:text-white'
-                    }`}
-                >
-                  <Layers size={13} />
-                  Khu Vực ({zones.length})
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setSidebarTab('PERSONS')}
-                  className={`flex items-center gap-1.5 px-2.5 py-1 rounded text-xs font-semibold transition-all ${sidebarTab === 'PERSONS'
-                    ? 'bg-cyan-500 text-black shadow-md'
-                    : 'text-slate-400 hover:text-white'
-                    }`}
-                >
-                  <Users size={13} />
-                  Hồ Sơ Người ({personProfiles.length})
-                </button>
-              </div>
-
-              <span className="text-[11px] font-mono text-[var(--color-secondary)]">
-                {sidebarTab === 'ZONES'
-                  ? `${occupiedZonesCount} Có người`
-                  : `${aiTrackingData?.count || 0} Hiện diện`}
-              </span>
+          {!currentZone ? (
+            <div className="alert">
+              <p>
+                Chưa có vùng quan sát. Chọn <strong>□ Chữ nhật</strong> hoặc{' '}
+                <strong>◇ Đa giác</strong> ở thanh trên để vẽ trực tiếp lên khung hình.
+              </p>
             </div>
-
-            {/* View 1: Zone Cards List */}
-            {sidebarTab === 'ZONES' && (
-              <div className="flex flex-col gap-2.5 max-h-[360px] overflow-y-auto pr-1">
-                {zoneOccupancyStates.length === 0 ? (
-                  <div className="text-center py-8 text-slate-500 text-xs">
-                    Chưa có khu vực nào. Hãy nhấn <strong>Vẽ đa giác</strong> hoặc chọn <strong>Vùng mẫu</strong> để bắt đầu.
-                  </div>
-                ) : (
-                  zoneOccupancyStates.map((os, idx) => {
-                    const { zone, status, occupied_count, occupant_ids, dwell_time_sec } = os;
-                    const isSelected = selectedZoneIndex === idx;
-                    const isOccupied = status === 'OCCUPIED';
-
-                    return (
-                      <div
-                        key={zone.id || idx}
-                        onClick={() => {
-                          setSelectedZoneIndex(idx);
-                          setToolMode('EDIT_VERTEX');
-                        }}
-                        className={`p-3 rounded-xl border transition-all cursor-pointer ${isSelected
-                          ? 'border-cyan-500 bg-cyan-950/20'
-                          : isOccupied
-                            ? 'border-rose-500/50 bg-rose-950/15'
-                            : 'border-[var(--color-border)] bg-[var(--color-neutral)] hover:border-slate-600'
-                          }`}
-                      >
-                        <div className="flex items-center justify-between gap-2">
-                          {/* Zone Name Input / Display */}
-                          <div className="flex items-center gap-2 flex-1 min-w-0">
-                            <span
-                              className="w-3 h-3 rounded-full shrink-0"
-                              style={{ backgroundColor: isOccupied ? '#ef4444' : zone.color || '#10b981' }}
-                            />
-                            <input
-                              type="text"
-                              value={zone.name}
-                              onChange={(e) => handleUpdateZoneName(idx, e.target.value)}
-                              onClick={(e) => e.stopPropagation()}
-                              className="bg-transparent text-xs font-semibold text-[var(--color-primary)] outline-none border-b border-transparent focus:border-cyan-400 truncate w-full"
-                            />
-                          </div>
-
-                          <div className="flex items-center gap-1.5 shrink-0">
-                            {/* Corner count badge */}
-                            <span className="text-[9px] font-mono text-cyan-400 bg-cyan-500/10 px-1.5 py-0.5 rounded border border-cyan-500/20">
-                              {zone.points.length} góc ({zone.points.length === 4 ? 'Chữ nhật' : zone.points.length === 5 ? 'Ngũ giác' : zone.points.length === 6 ? 'Lục giác' : `${zone.points.length} cạnh`})
-                            </span>
-
-                            {/* Occupancy Status Badge */}
-                            <span
-                              className={`text-[10px] font-mono font-bold px-2 py-0.5 rounded-full shrink-0 flex items-center gap-1 ${isOccupied
-                                ? 'bg-rose-500/20 text-rose-300 border border-rose-500/40'
-                                : 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40'
-                                }`}
-                            >
-                              <span
-                                className={`w-1.5 h-1.5 rounded-full ${isOccupied ? 'bg-rose-400 animate-ping' : 'bg-emerald-400'
-                                  }`}
-                              />
-                              {isOccupied ? `CÓ NGƯỜI (${occupied_count})` : 'ĐANG TRỐNG'}
-                            </span>
-                          </div>
-                        </div>
-
-                        {/* Quick actions for selected zone: Add corner button */}
-                        {isSelected && (
-                          <div className="flex items-center justify-between bg-black/30 px-2 py-1.5 rounded-lg border border-cyan-500/20 mt-2 text-xs">
-                            <span className="text-[10px] text-slate-400">Hình dạng vùng:</span>
-                            <div className="flex items-center gap-1">
-                              <button
-                                type="button"
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  handleAddVertexToSelectedZone(idx);
-                                }}
-                                className="px-2 py-0.5 rounded bg-cyan-500/20 text-cyan-300 hover:bg-cyan-500/30 text-[10px] font-semibold border border-cyan-500/30 flex items-center gap-1"
-                                title="Thêm 1 góc (đỉnh) vào vùng này"
-                              >
-                                <Plus size={10} /> Thêm góc
-                              </button>
-                              {zone.points.length > 3 && (
-                                <button
-                                  type="button"
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    handleDeleteVertexFromSelectedZone(idx);
-                                  }}
-                                  className="px-2 py-0.5 rounded bg-rose-500/20 text-rose-300 hover:bg-rose-500/30 text-[10px] font-semibold border border-rose-500/30"
-                                  title="Bớt 1 góc"
-                                >
-                                  Bớt góc
-                                </button>
-                              )}
-                            </div>
-                          </div>
-                        )}
-
-                        {/* Details row: Occupants & Dwell time */}
-                        <div className="flex items-center justify-between text-[11px] text-[var(--color-secondary)] font-mono mt-2 pt-2 border-t border-[var(--color-border)]/60">
-                          <div>
-                            {isOccupied ? (
-                              <span className="text-rose-300">
-                                Người: {occupant_ids.join(', ')}
-                              </span>
-                            ) : (
-                              <span className="text-slate-500">Không có người</span>
-                            )}
-                          </div>
-
-                          {isOccupied && dwell_time_sec > 0 && (
-                            <div className="text-amber-300">
-                              Thời gian: {dwell_time_sec}s
-                            </div>
-                          )}
-
-                          <div className="flex items-center gap-1">
-                            {/* Color picker */}
-                            <input
-                              type="color"
-                              value={zone.color || '#00f0ff'}
-                              onChange={(e) => handleUpdateZoneColor(idx, e.target.value)}
-                              onClick={(e) => e.stopPropagation()}
-                              className="w-4 h-4 rounded cursor-pointer bg-transparent border-0"
-                              title="Đổi màu vùng"
-                            />
-
-                            {/* Delete Zone */}
-                            <button
-                              type="button"
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                handleDeleteZone(idx);
-                              }}
-                              className="p-1 text-slate-500 hover:text-rose-400 transition-colors"
-                              title="Xóa vùng"
-                            >
-                              <Trash2 size={13} />
-                            </button>
-                          </div>
-                        </div>
-                      </div>
-                    );
-                  })
-                )}
+          ) : (
+            <>
+              <div className="field">
+                <label>
+                  Tên vùng
+                  <input
+                    id="zone-name"
+                    type="text"
+                    value={currentZone.name}
+                    onChange={(e) => updateSelectedZone({ name: e.target.value })}
+                  />
+                </label>
               </div>
-            )}
 
-            {/* View 2: Person Dossier Cards List */}
-            {sidebarTab === 'PERSONS' && (
-              <div className="flex flex-col gap-2.5 max-h-[360px] overflow-y-auto pr-1">
-                {personProfiles.length === 0 ? (
-                  <div className="text-center py-8 text-slate-500 text-xs">
-                    Chưa có hồ sơ người nào được ghi nhận hôm nay.
-                    <br />
-                    <button
-                      type="button"
-                      onClick={() => setIsSimulating(true)}
-                      className="mt-2 text-cyan-400 underline font-mono text-[11px]"
+              <div className="su-form-grid-2">
+                <div className="field">
+                  <label>
+                    Nhóm hoạt động
+                    <select
+                      aria-label="Nhóm hoạt động"
+                      value={currentActivityGroup}
+                      onChange={(e) =>
+                        updateSelectedZone({ activity_group: e.target.value })
+                      }
                     >
-                      Nhấn vào đây để Test Nhận Diện Người & ReID!
-                    </button>
+                      <option value="Tạ & sức mạnh">Tạ &amp; sức mạnh</option>
+                      <option value="Tim mạch">Tim mạch</option>
+                      <option value="Chức năng">Chức năng</option>
+                      <option value="Phục hồi">Phục hồi</option>
+                    </select>
+                  </label>
+                </div>
+
+                <div className="field">
+                  <label>Màu khung</label>
+                  <div className="su-swatch-row" style={{ height: 36 }}>
+                    {ZONE_COLOR_SWATCHES.map((swatch) => (
+                      <button
+                        key={swatch}
+                        type="button"
+                        aria-label={`Chọn màu vùng ${swatch}`}
+                        className={`su-swatch ${
+                          currentZoneColor.toLowerCase() === swatch.toLowerCase()
+                            ? 'active'
+                            : ''
+                        }`}
+                        style={{ backgroundColor: swatch }}
+                        onClick={() => updateSelectedZone({ color: swatch })}
+                      />
+                    ))}
+                  </div>
+                </div>
+              </div>
+
+              <div className="su-form-grid-3">
+                <div className="field">
+                  <label>
+                    Sức chứa
+                    <input
+                      id="zone-capacity"
+                      type="number"
+                      value={currentCapacity}
+                      min={1}
+                      onChange={(e) =>
+                        updateSelectedZone({
+                          zone_capacity: Math.max(1, Number(e.target.value) || 1),
+                        })
+                      }
+                    />
+                  </label>
+                </div>
+                <div className="field">
+                  <label>
+                    Cảnh báo (%)
+                    <input
+                      id="zone-threshold"
+                      type="number"
+                      value={currentThreshold}
+                      min={1}
+                      max={100}
+                      onChange={(e) =>
+                        updateSelectedZone({
+                          zone_threshold: Math.max(
+                            1,
+                            Math.min(100, Number(e.target.value) || 1),
+                          ),
+                        })
+                      }
+                    />
+                  </label>
+                </div>
+                <div className="field">
+                  <label>
+                    Lưu lại (phút)
+                    <input
+                      id="zone-dwell-min"
+                      type="number"
+                      value={currentDwellMin}
+                      min={1}
+                      onChange={(e) =>
+                        updateSelectedZone({
+                          dwell_threshold_min: Math.max(
+                            1,
+                            Number(e.target.value) || 1,
+                          ),
+                        })
+                      }
+                    />
+                  </label>
+                </div>
+              </div>
+
+              <div
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  paddingTop: 10,
+                  marginTop: 6,
+                  borderTop: '1px solid var(--line)',
+                  gap: 8,
+                }}
+              >
+                <button
+                  type="button"
+                  className="su-btn sm danger"
+                  disabled={zones.length === 0}
+                  onClick={() => handleDeleteZone(selectedZoneIndex)}
+                >
+                  <Trash2 size={13} /> Xóa vùng
+                </button>
+                <span style={{ fontSize: 12.5, color: 'var(--muted)' }}>
+                  Cảnh báo từ <b id="zone-count">{computedThresholdCount}</b> người
+                </span>
+              </div>
+            </>
+          )}
+
+          {/* Collapsible Live AI Monitoring & Zone Events */}
+          <details className="su-zone-details">
+            <summary>
+              <span>
+                Giám sát AI &amp; Nhật ký ({aiTrackingData?.count || 0} hiện diện ·{' '}
+                {eventLogs.length} sự kiện)
+              </span>
+              <ChevronDown size={15} />
+            </summary>
+
+            <div style={{ marginTop: 10 }}>
+              {personProfiles.slice(0, 4).map((p) => (
+                <div
+                  key={p.person_id}
+                  onClick={() => handleOpenPersonDossier(p.person_id)}
+                  className="minirow cursor-pointer hover:text-[var(--accent)]"
+                >
+                  <span className="flex items-center gap-1.5 font-medium text-[var(--ink)]">
+                    <User size={12} />
+                    {p.name} ({p.person_id})
+                    {p.is_locked && <Lock size={10} />}
+                  </span>
+                  <span>
+                    {p.current_zone} · {Math.floor((p.total_dwell_seconds || 0) / 60)}p{' '}
+                    {(p.total_dwell_seconds || 0) % 60}s ↗
+                  </span>
+                </div>
+              ))}
+
+              <div className="flex flex-col gap-1.5 max-h-[160px] overflow-y-auto pr-1 mt-2">
+                {eventLogs.length === 0 ? (
+                  <div className="text-[12px] text-[var(--muted)] py-1">
+                    Chưa có sự kiện ra/vào vùng nào được ghi nhận.
                   </div>
                 ) : (
-                  personProfiles.map((p) => (
+                  eventLogs.slice(0, 12).map((log) => (
                     <div
-                      key={p.person_id}
-                      onClick={() => handleOpenPersonDossier(p.person_id)}
-                      className="p-3 rounded-xl border border-[var(--color-border)] bg-[var(--color-neutral)] hover:border-cyan-500/50 cursor-pointer transition-all flex items-center justify-between gap-3 group"
+                      key={log.id}
+                      className="minirow"
+                      style={{ alignItems: 'flex-start', flexDirection: 'column', gap: 2 }}
                     >
-                      <div className="flex items-center gap-2.5 min-w-0">
-                        <div
-                          className="w-10 h-10 rounded-lg overflow-hidden bg-black/40 border flex items-center justify-center shrink-0"
-                          style={{ borderColor: p.dominant_color || '#38bdf8' }}
-                        >
-                          {p.avatar_url ? (
-                            <img src={p.avatar_url} alt={p.name} className="w-full h-full object-cover" />
-                          ) : (
-                            <User size={18} style={{ color: p.dominant_color || '#38bdf8' }} />
-                          )}
-                        </div>
-                        <div className="min-w-0">
-                          <div className="flex items-center gap-1.5">
-                            <span className="text-xs font-bold text-[var(--color-primary)] truncate group-hover:text-cyan-400 transition-colors">
-                              {p.name}
-                            </span>
-                            {p.is_locked && <Lock size={10} className="text-amber-400 shrink-0" />}
-                          </div>
-                          <div className="text-[10px] font-mono text-slate-400 flex items-center gap-1.5 mt-0.5">
-                            <span className="text-cyan-400 font-semibold">{p.person_id}</span>
-                            <span>•</span>
-                            <span className="truncate">{p.current_zone || 'Khu vực camera'}</span>
-                          </div>
-                        </div>
-                      </div>
-
-                      <div className="flex flex-col items-end gap-1 shrink-0">
+                      <div className="flex items-center justify-between w-full text-[11px]">
                         <span
-                          className={`text-[9px] font-mono font-bold px-2 py-0.5 rounded-full ${p.is_present
-                            ? 'bg-rose-500/20 text-rose-300 border border-rose-500/30'
-                            : 'bg-slate-700/50 text-slate-400'
-                            }`}
+                          className={`tag ${
+                            log.event_type === 'ENTRY'
+                              ? 'good'
+                              : log.event_type === 'DWELL_ALERT'
+                              ? 'bad'
+                              : 'warn'
+                          }`}
                         >
-                          {p.is_present ? 'HIỆN DIỆN' : 'ĐÃ RỜI'}
+                          {log.event_type}
                         </span>
-                        <span className="text-[10px] font-mono text-amber-300">
-                          {Math.floor((p.total_dwell_seconds || 0) / 60)}p {(p.total_dwell_seconds || 0) % 60}s
-                        </span>
+                        <span className="text-[var(--muted)]">{log.timestamp}</span>
                       </div>
+                      <div className="text-[12px] text-[var(--ink)]">{log.message}</div>
                     </div>
                   ))
                 )}
               </div>
-            )}
-          </div>
-
-          {/* Card: Nhật Ký Sự Kiện Real-Time (Real-Time Audit Log) */}
-          <div className="card-panel p-4 flex flex-col gap-3">
-            <div className="flex items-center justify-between border-b border-[var(--color-border)] pb-2.5">
-              <div className="flex items-center gap-2">
-                <Radio size={16} className="text-amber-400 animate-pulse" />
-                <h3 className="font-bold text-sm text-[var(--color-primary)]">
-                  NHẬT KÝ SỰ KIỆN KHU VỰC
-                </h3>
-              </div>
-              <span className="text-[10px] font-mono text-cyan-400 bg-cyan-500/10 px-2 py-0.5 rounded">
-                TRỰC TIẾP
-              </span>
             </div>
-
-            <div className="flex flex-col gap-2 max-h-[200px] overflow-y-auto font-mono text-xs pr-1">
-              {eventLogs.length === 0 ? (
-                <div className="text-center py-6 text-slate-500 text-xs">
-                  Đang giám sát luồng AI... Chưa có sự kiện mới.
-                </div>
-              ) : (
-                eventLogs.map((log) => (
-                  <div
-                    key={log.id}
-                    className="p-2 rounded-lg bg-[var(--color-neutral)] border border-[var(--color-border)] flex items-start gap-2 text-[11px]"
-                  >
-                    <span
-                      className={`w-1.5 h-1.5 rounded-full mt-1 shrink-0 ${log.event_type === 'ENTRY' ? 'bg-rose-400 animate-pulse' : 'bg-emerald-400'
-                        }`}
-                    />
-                    <div className="flex-1">
-                      <div className="flex items-center justify-between text-slate-400 text-[10px]">
-                        <span>{log.timestamp}</span>
-                        <span className={log.event_type === 'ENTRY' ? 'text-rose-300 font-bold' : 'text-emerald-300'}>
-                          {log.event_type}
-                        </span>
-                      </div>
-                      <div className="text-[var(--color-primary)] mt-0.5 font-sans text-xs">
-                        {log.message}
-                      </div>
-                    </div>
-                  </div>
-                ))
-              )}
-            </div>
-          </div>
-        </div>
+          </details>
+        </section>
       </div>
 
       {/* Person Detail & Identity Dossier Modal */}
@@ -1891,10 +2769,11 @@ export default function ZoneMonitoringStudio({
         isOpen={isPersonModalOpen}
         person={selectedPersonForModal}
         onClose={() => setIsPersonModalOpen(false)}
+        onNotify={notify}
         onPersonUpdated={(updated) => {
           setSelectedPersonForModal(updated);
           setPersonProfiles((prev) =>
-            prev.map((p) => (p.person_id === updated.person_id ? updated : p))
+            prev.map((p) => (p.person_id === updated.person_id ? updated : p)),
           );
         }}
       />
